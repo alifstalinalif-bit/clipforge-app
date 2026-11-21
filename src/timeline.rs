@@ -1,86 +1,10 @@
+use crate::model::*;
 use crate::theme::*;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
-pub const FPS: f64 = 30.0;
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
-fn next_id() -> u64 {
-    NEXT_ID.fetch_add(1, Ordering::Relaxed)
-}
-const HEADER_W: f32 = 52.0;
+const HEADER_W: f32 = 56.0;
 const RULER_H: f32 = 24.0;
 const HANDLE_W: f32 = 24.0;
-const MIN_LEN: f64 = 0.1;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind {
-    Video,
-    Audio,
-    Image,
-}
-
-impl Kind {
-    pub fn color(self) -> Color32 {
-        match self {
-            Kind::Video => VIDEO,
-            Kind::Audio => AUDIO,
-            Kind::Image => IMAGE,
-        }
-    }
-    pub fn label(self) -> &'static str {
-        match self {
-            Kind::Video => "Video",
-            Kind::Audio => "Audio",
-            Kind::Image => "Gambar",
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct MediaItem {
-    pub name: String,
-    pub path: String,
-    pub kind: Kind,
-    pub duration: f64,
-}
-
-#[derive(Clone)]
-pub struct Clip {
-    pub id: u64,
-    pub name: String,
-    pub path: String,
-    pub kind: Kind,
-    pub start: f64,   // posisi di timeline (detik)
-    pub len: f64,     // durasi di timeline
-    pub src_in: f64,  // titik mulai di file sumber
-    pub src_dur: f64, // durasi total file sumber (INFINITY untuk gambar)
-    pub opacity: f32,
-    pub volume: f32,
-}
-
-impl Clip {
-    pub fn end(&self) -> f64 {
-        self.start + self.len
-    }
-    pub fn max_len(&self) -> f64 {
-        self.src_dur - self.src_in
-    }
-}
-
-#[derive(Clone)]
-pub struct Track {
-    pub name: String,
-    pub audio: bool,
-    pub clips: Vec<Clip>,
-}
-
-impl Track {
-    fn accepts(&self, k: Kind) -> bool {
-        self.audio == (k == Kind::Audio)
-    }
-}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Drag {
@@ -128,208 +52,48 @@ impl Geo {
 }
 
 pub struct Timeline {
-    pub tracks: Vec<Track>,
-    pub playhead: f64,
+    pub p: Project,
     pub zoom: f32, // piksel per detik
     pub scroll: f64,
-    pub selected: Option<(usize, usize)>,
     pub snap: bool,
     snap_line: Option<f64>,
     drag: Drag,
-    undo: Vec<Vec<Track>>,
-    redo: Vec<Vec<Track>>,
     last_width: f32,
 }
 
 impl Timeline {
     pub fn new() -> Self {
-        let t = |n: &str, audio: bool| Track { name: n.into(), audio, clips: vec![] };
         Self {
-            tracks: vec![t("V2", false), t("V1", false), t("A1", true), t("A2", true)],
-            playhead: 0.0,
+            p: Project::new(),
             zoom: 60.0,
             scroll: 0.0,
-            selected: None,
             snap: true,
             snap_line: None,
             drag: Drag::None,
-            undo: vec![],
-            redo: vec![],
             last_width: 800.0,
-        }
-    }
-
-    pub fn duration(&self) -> f64 {
-        self.tracks
-            .iter()
-            .flat_map(|t| t.clips.iter())
-            .map(|c| c.end())
-            .fold(0.0, f64::max)
-    }
-
-    pub fn timecode(t: f64) -> String {
-        let fps = FPS as u64;
-        let total = (t.max(0.0) * FPS).round() as u64;
-        let f = total % fps;
-        let s = (total / fps) % 60;
-        let m = (total / fps / 60) % 60;
-        let h = total / fps / 3600;
-        format!("{h:02}:{m:02}:{s:02}:{f:02}")
-    }
-
-    // ---------- undo / redo ----------
-
-    pub fn push_undo(&mut self) {
-        self.undo.push(self.tracks.clone());
-        if self.undo.len() > 60 {
-            self.undo.remove(0);
-        }
-        self.redo.clear();
-    }
-
-    pub fn undo(&mut self) {
-        if let Some(prev) = self.undo.pop() {
-            self.redo.push(std::mem::replace(&mut self.tracks, prev));
-            self.selected = None;
-        }
-    }
-
-    pub fn redo(&mut self) {
-        if let Some(next) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.tracks, next));
-            self.selected = None;
-        }
-    }
-
-    // ---------- editing ----------
-
-    fn track_end(&self, ti: usize) -> f64 {
-        self.tracks[ti].clips.iter().map(|c| c.end()).fold(0.0, f64::max)
-    }
-
-    fn make_clip(m: &MediaItem, start: f64) -> Clip {
-        Clip {
-            id: next_id(),
-            name: m.name.clone(),
-            path: m.path.clone(),
-            kind: m.kind,
-            start,
-            len: m.duration.max(MIN_LEN),
-            src_in: 0.0,
-            src_dur: if m.kind == Kind::Image { f64::INFINITY } else { m.duration },
-            opacity: 1.0,
-            volume: 1.0,
-        }
-    }
-
-    /// Tambah media di ujung track (video -> V1 + audio di A1).
-    pub fn add_media(&mut self, m: &MediaItem) {
-        self.push_undo();
-        let (v1, a1) = (1usize, 2usize);
-        match m.kind {
-            Kind::Audio => {
-                let s = self.track_end(a1);
-                self.tracks[a1].clips.push(Self::make_clip(m, s));
-                self.selected = Some((a1, self.tracks[a1].clips.len() - 1));
-                self.playhead = s;
-            }
-            _ => {
-                let s = self.track_end(v1);
-                self.tracks[v1].clips.push(Self::make_clip(m, s));
-                let sel = (v1, self.tracks[v1].clips.len() - 1);
-                if m.kind == Kind::Video {
-                    let mut a = Self::make_clip(m, s);
-                    a.kind = Kind::Audio;
-                    self.tracks[a1].clips.push(a);
-                }
-                self.selected = Some(sel);
-                self.playhead = s;
-            }
-        }
-        if self.playhead < self.scroll {
-            self.scroll = self.playhead;
-        }
-    }
-
-    pub fn split_at_playhead(&mut self) -> bool {
-        let t = self.playhead;
-        let inside = |c: &Clip| t > c.start + MIN_LEN && t < c.end() - MIN_LEN;
-        let mut targets: Vec<(usize, usize)> = vec![];
-        if let Some((ti, ci)) = self.selected {
-            if ci < self.tracks[ti].clips.len() && inside(&self.tracks[ti].clips[ci]) {
-                targets.push((ti, ci));
-            }
-        }
-        if targets.is_empty() {
-            for (ti, tr) in self.tracks.iter().enumerate() {
-                for (ci, c) in tr.clips.iter().enumerate() {
-                    if inside(c) {
-                        targets.push((ti, ci));
-                    }
-                }
-            }
-        }
-        if targets.is_empty() {
-            return false;
-        }
-        self.push_undo();
-        for (ti, ci) in targets {
-            let c = &mut self.tracks[ti].clips[ci];
-            let mut right = c.clone();
-            right.id = next_id();
-            right.start = t;
-            right.src_in = c.src_in + (t - c.start);
-            right.len = c.end() - t;
-            c.len = t - c.start;
-            self.tracks[ti].clips.push(right);
-        }
-        self.selected = None;
-        true
-    }
-
-    pub fn delete_selected(&mut self) {
-        if let Some((ti, ci)) = self.selected {
-            if ci < self.tracks[ti].clips.len() {
-                self.push_undo();
-                self.tracks[ti].clips.remove(ci);
-            }
-            self.selected = None;
-        }
-    }
-
-    pub fn duplicate_selected(&mut self) {
-        if let Some((ti, ci)) = self.selected {
-            if ci < self.tracks[ti].clips.len() {
-                self.push_undo();
-                let mut c = self.tracks[ti].clips[ci].clone();
-                c.id = next_id();
-                c.start = c.end();
-                self.tracks[ti].clips.push(c);
-                self.selected = Some((ti, self.tracks[ti].clips.len() - 1));
-            }
         }
     }
 
     pub fn follow_playhead(&mut self) {
         let vis = ((self.last_width - HEADER_W) / self.zoom) as f64;
-        if self.playhead > self.scroll + vis * 0.95 || self.playhead < self.scroll {
-            self.scroll = (self.playhead - vis * 0.1).max(0.0);
+        if self.p.playhead > self.scroll + vis * 0.95 || self.p.playhead < self.scroll {
+            self.scroll = (self.p.playhead - vis * 0.1).max(0.0);
         }
     }
 
     fn fit(&mut self) {
-        let d = self.duration().max(1.0);
+        let d = self.p.duration().max(1.0);
         self.zoom = (((self.last_width - HEADER_W - 24.0) as f64 / d) as f32).clamp(6.0, 600.0);
         self.scroll = 0.0;
     }
 
     // ---------- snapping ----------
 
-    fn snap_points(&self, ignore: (usize, usize)) -> Vec<f64> {
-        let mut pts = vec![0.0, self.playhead];
-        for (ti, tr) in self.tracks.iter().enumerate() {
+    fn snap_points(&self, ignore: &[(usize, usize)]) -> Vec<f64> {
+        let mut pts = vec![0.0, self.p.playhead];
+        for (ti, tr) in self.p.tracks.iter().enumerate() {
             for (ci, c) in tr.clips.iter().enumerate() {
-                if (ti, ci) != ignore {
+                if !ignore.contains(&(ti, ci)) {
                     pts.push(c.start);
                     pts.push(c.end());
                 }
@@ -338,7 +102,7 @@ impl Timeline {
         pts
     }
 
-    fn snap_time(&mut self, t: f64, ignore: (usize, usize)) -> f64 {
+    fn snap_time(&mut self, t: f64, ignore: &[(usize, usize)]) -> f64 {
         self.snap_line = None;
         if !self.snap {
             return t;
@@ -360,7 +124,7 @@ impl Timeline {
         }
     }
 
-    fn snap_edges(&mut self, start: f64, len: f64, ignore: (usize, usize)) -> f64 {
+    fn snap_edges(&mut self, start: f64, len: f64, ignore: &[(usize, usize)]) -> f64 {
         self.snap_line = None;
         if !self.snap {
             return start;
@@ -393,14 +157,14 @@ impl Timeline {
         if p.x < g.rect.left() + HEADER_W {
             return Drag::None;
         }
-        if (p.x - g.x(self.playhead)).abs() < 10.0 {
+        if (p.x - g.x(self.p.playhead)).abs() < 10.0 {
             return Drag::Scrub;
         }
-        if let Some(ti) = g.track_at(p.y, self.tracks.len()) {
-            for ci in (0..self.tracks[ti].clips.len()).rev() {
-                let c = &self.tracks[ti].clips[ci];
+        if let Some(ti) = g.track_at(p.y, self.p.tracks.len()) {
+            for ci in (0..self.p.tracks[ti].clips.len()).rev() {
+                let c = &self.p.tracks[ti].clips[ci];
                 let r = g.clip_rect(ti, c);
-                let sel = self.selected == Some((ti, ci));
+                let sel = self.p.selected == Some((ti, ci));
                 let hit = if sel { r.expand2(Vec2::new(10.0, 0.0)) } else { r };
                 if p.x >= hit.left() && p.x <= hit.right() {
                     let hw = HANDLE_W.min(r.width() * 0.35);
@@ -418,85 +182,111 @@ impl Timeline {
     }
 
     fn apply_drag(&mut self, g: &Geo, p: Pos2) {
-        let n = self.tracks.len();
+        let n = self.p.tracks.len();
         match self.drag {
-            Drag::Scrub => self.playhead = g.t(p.x).max(0.0),
+            Drag::Scrub => self.p.playhead = g.t(p.x).max(0.0),
             Drag::Move { ti, ci, grab } => {
-                if ci >= self.tracks[ti].clips.len() {
+                if self.p.clip((ti, ci)).is_none() {
                     return;
                 }
-                let (len, kind) = {
-                    let c = &self.tracks[ti].clips[ci];
-                    (c.len, c.kind)
+                let (len, kind, old_start, link) = {
+                    let c = &self.p.tracks[ti].clips[ci];
+                    (c.len, c.kind, c.start, c.link)
                 };
+                let group = self.p.linked((ti, ci));
                 let raw = (g.t(p.x) - grab).max(0.0);
-                let start = self.snap_edges(raw, len, (ti, ci));
+                let snapped = self.snap_edges(raw, len, &group);
+                let mut d = snapped - old_start;
+                // pasangan terhubung ikut bergeser dan tidak boleh keluar dari awal timeline
+                if link != 0 {
+                    for &(lt, lc) in group.iter().skip(1) {
+                        let s = self.p.tracks[lt].clips[lc].start;
+                        if s + d < 0.0 {
+                            d = -s;
+                        }
+                    }
+                    for &(lt, lc) in group.iter().skip(1) {
+                        self.p.tracks[lt].clips[lc].start += d;
+                    }
+                }
+                let start = (old_start + d).max(0.0);
+
                 let mut nti = ti;
                 if let Some(tj) = g.track_at(p.y, n) {
-                    if tj != ti && self.tracks[tj].accepts(kind) {
+                    if tj != ti && self.p.tracks[tj].accepts(kind) {
                         nti = tj;
                     }
                 }
                 if nti == ti {
-                    self.tracks[ti].clips[ci].start = start;
+                    self.p.tracks[ti].clips[ci].start = start;
                 } else {
-                    let mut c = self.tracks[ti].clips.remove(ci);
+                    let mut c = self.p.tracks[ti].clips.remove(ci);
                     c.start = start;
-                    self.tracks[nti].clips.push(c);
-                    let nci = self.tracks[nti].clips.len() - 1;
+                    self.p.tracks[nti].clips.push(c);
+                    let nci = self.p.tracks[nti].clips.len() - 1;
                     self.drag = Drag::Move { ti: nti, ci: nci, grab };
-                    self.selected = Some((nti, nci));
+                    self.p.selected = Some((nti, nci));
                 }
             }
             Drag::TrimL { ti, ci } => {
-                if ci >= self.tracks[ti].clips.len() {
+                if self.p.clip((ti, ci)).is_none() {
                     return;
                 }
-                let (s, e, si) = {
-                    let c = &self.tracks[ti].clips[ci];
-                    (c.start, c.end(), c.src_in)
+                let (s, e, si, speed, finite) = {
+                    let c = &self.p.tracks[ti].clips[ci];
+                    (c.start, c.end(), c.src_in, c.speed as f64, c.src_dur.is_finite())
                 };
-                let lo = (s - si).max(0.0);
+                let lo = if finite { (s - si / speed.max(0.01)).max(0.0) } else { 0.0 };
                 let hi = e - MIN_LEN;
-                let raw = self.snap_time(g.t(p.x), (ti, ci));
+                let raw = self.snap_time(g.t(p.x), &[(ti, ci)]);
                 let ns = raw.min(hi).max(lo);
-                let c = &mut self.tracks[ti].clips[ci];
+                let c = &mut self.p.tracks[ti].clips[ci];
                 let d = ns - c.start;
-                c.src_in += d;
+                if finite {
+                    c.src_in += d * speed;
+                }
                 c.len -= d;
                 c.start = ns;
+                c.shift_keys(-d);
             }
             Drag::TrimR { ti, ci } => {
-                if ci >= self.tracks[ti].clips.len() {
+                if self.p.clip((ti, ci)).is_none() {
                     return;
                 }
                 let (s, maxl) = {
-                    let c = &self.tracks[ti].clips[ci];
+                    let c = &self.p.tracks[ti].clips[ci];
                     (c.start, c.max_len())
                 };
                 let lo = s + MIN_LEN;
                 let hi = s + maxl;
-                let raw = self.snap_time(g.t(p.x), (ti, ci));
+                let raw = self.snap_time(g.t(p.x), &[(ti, ci)]);
                 let ne = raw.min(hi).max(lo);
-                self.tracks[ti].clips[ci].len = ne - s;
+                self.p.tracks[ti].clips[ci].len = ne - s;
             }
             Drag::Pan | Drag::None => {}
         }
     }
 
     fn tap(&mut self, g: &Geo, p: Pos2) {
-        match self.hit_test(g, p) {
-            Drag::Scrub => self.playhead = g.t(p.x).max(0.0),
-            Drag::Move { ti, ci, .. } | Drag::TrimL { ti, ci } | Drag::TrimR { ti, ci } => {
-                self.selected = Some((ti, ci))
+        // tap pada header track: nyalakan/matikan (mute audio / sembunyikan video)
+        if p.x < g.rect.left() + HEADER_W && p.y > g.rect.top() + RULER_H {
+            if let Some(ti) = g.track_at(p.y, self.p.tracks.len()) {
+                self.p.tracks[ti].off = !self.p.tracks[ti].off;
             }
-            Drag::Pan => self.selected = None,
+            return;
+        }
+        match self.hit_test(g, p) {
+            Drag::Scrub => self.p.playhead = g.t(p.x).max(0.0),
+            Drag::Move { ti, ci, .. } | Drag::TrimL { ti, ci } | Drag::TrimR { ti, ci } => {
+                self.p.selected = Some((ti, ci))
+            }
+            Drag::Pan => self.p.selected = None,
             Drag::None => {}
         }
     }
 
     fn toolbar(&mut self, ui: &mut Ui, playing: &mut bool) {
-        let dur = self.duration();
+        let dur = self.p.duration();
         egui::ScrollArea::horizontal()
             .id_salt("tl_toolbar")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -505,14 +295,14 @@ impl Timeline {
                     let sz = Vec2::new(40.0, 28.0);
                     let (r, _) = ui.allocate_exact_size(sz, Sense::hover());
                     if icon_button(ui, r, "tl_start", Icon::ToStart, false).clicked() {
-                        self.playhead = 0.0;
+                        self.p.playhead = 0.0;
                         self.scroll = 0.0;
                     }
                     let (r, _) = ui.allocate_exact_size(Vec2::new(48.0, 28.0), Sense::hover());
                     let ic = if *playing { Icon::Pause } else { Icon::Play };
                     if icon_button(ui, r, "tl_play", ic, true).clicked() {
-                        if !*playing && self.playhead >= dur - 0.01 {
-                            self.playhead = 0.0;
+                        if !*playing && self.p.playhead >= dur - 0.01 {
+                            self.p.playhead = 0.0;
                         }
                         if dur > 0.0 {
                             *playing = !*playing;
@@ -520,30 +310,45 @@ impl Timeline {
                     }
                     let (r, _) = ui.allocate_exact_size(sz, Sense::hover());
                     if icon_button(ui, r, "tl_end", Icon::ToEnd, false).clicked() {
-                        self.playhead = dur;
+                        self.p.playhead = dur;
                     }
-                    ui.monospace(Self::timecode(self.playhead));
+                    ui.monospace(Project::timecode(self.p.playhead));
                     ui.separator();
 
-                    let has_sel = self.selected.is_some();
-                    if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Undo")).clicked() {
-                        self.undo();
+                    let has_sel = self.p.selected.is_some();
+                    if ui.add_enabled(self.p.can_undo(), egui::Button::new("Undo")).clicked() {
+                        self.p.undo();
                     }
-                    if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Redo")).clicked() {
-                        self.redo();
+                    if ui.add_enabled(self.p.can_redo(), egui::Button::new("Redo")).clicked() {
+                        self.p.redo();
                     }
                     ui.separator();
                     if ui.button("Split").clicked() {
-                        self.split_at_playhead();
+                        self.p.split_at_playhead();
+                    }
+                    if ui.add_enabled(has_sel, egui::Button::new("Trim [")).clicked() {
+                        self.p.trim_to_playhead(true);
+                    }
+                    if ui.add_enabled(has_sel, egui::Button::new("Trim ]")).clicked() {
+                        self.p.trim_to_playhead(false);
                     }
                     if ui.add_enabled(has_sel, egui::Button::new("Duplikat")).clicked() {
-                        self.duplicate_selected();
+                        self.p.duplicate_selected();
                     }
                     if ui.add_enabled(has_sel, egui::Button::new("Hapus")).clicked() {
-                        self.delete_selected();
+                        self.p.delete_selected();
+                    }
+                    if ui.add_enabled(has_sel, egui::Button::new("Ripple")).clicked() {
+                        self.p.ripple_delete_selected();
                     }
                     ui.separator();
                     ui.toggle_value(&mut self.snap, "Snap");
+                    if ui.button("+V").clicked() {
+                        self.p.add_video_track();
+                    }
+                    if ui.button("+A").clicked() {
+                        self.p.add_audio_track();
+                    }
                     ui.separator();
                     if ui.button("-").clicked() {
                         self.zoom = (self.zoom / 1.4).clamp(6.0, 600.0);
@@ -564,8 +369,8 @@ impl Timeline {
         let size = ui.available_size();
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
         self.last_width = rect.width();
-        let n = self.tracks.len();
-        let track_h = ((rect.height() - RULER_H) / n as f32).clamp(24.0, 48.0);
+        let n = self.p.tracks.len();
+        let track_h = ((rect.height() - RULER_H) / n as f32).clamp(22.0, 48.0);
 
         // Pinch-to-zoom (dua jari)
         let (zd, mt, hover) = ui.input(|i| (i.zoom_delta(), i.multi_touch(), i.pointer.hover_pos()));
@@ -592,10 +397,10 @@ impl Timeline {
                     self.drag = self.hit_test(&g, p);
                     match self.drag {
                         Drag::Move { ti, ci, .. } | Drag::TrimL { ti, ci } | Drag::TrimR { ti, ci } => {
-                            self.selected = Some((ti, ci));
-                            self.push_undo();
+                            self.p.selected = Some((ti, ci));
+                            self.p.push_undo();
                         }
-                        Drag::Scrub => self.playhead = g.t(p.x).max(0.0),
+                        Drag::Scrub => self.p.playhead = g.t(p.x).max(0.0),
                         _ => {}
                     }
                 }
@@ -618,14 +423,12 @@ impl Timeline {
             }
         }
 
-        // Geometri bisa berubah karena drag (scroll), hitung ulang untuk menggambar
         let g = Geo { rect, zoom: self.zoom, scroll: self.scroll, track_h };
         self.paint(ui, &g);
     }
 
     fn paint(&self, ui: &Ui, g: &Geo) {
         let rect = g.rect;
-        let n = self.tracks.len();
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, BG);
 
@@ -633,7 +436,7 @@ impl Timeline {
         let bp = painter.with_clip_rect(body);
 
         // latar track
-        for (i, tr) in self.tracks.iter().enumerate() {
+        for (i, tr) in self.p.tracks.iter().enumerate() {
             let y = g.track_top(i);
             let col = if tr.audio { Color32::from_rgb(29, 34, 31) } else { Color32::from_rgb(29, 31, 37) };
             bp.rect_filled(
@@ -661,7 +464,7 @@ impl Timeline {
             bp.text(
                 Pos2::new(x + 3.0, rect.top() + 1.0),
                 Align2::LEFT_TOP,
-                Self::timecode(t),
+                Project::timecode(t),
                 FontId::monospace(9.0),
                 Color32::from_gray(185),
             );
@@ -669,14 +472,38 @@ impl Timeline {
         }
 
         // clip
-        for (ti, tr) in self.tracks.iter().enumerate() {
+        for (ti, tr) in self.p.tracks.iter().enumerate() {
             for (ci, c) in tr.clips.iter().enumerate() {
                 let r = g.clip_rect(ti, c);
                 if r.right() < body.left() || r.left() > body.right() {
                     continue;
                 }
-                let sel = self.selected == Some((ti, ci));
-                bp.rect_filled(r, 5.0, c.kind.color());
+                let sel = self.p.selected == Some((ti, ci));
+                let mut col = kind_color(c.kind);
+                if tr.off {
+                    col = col.gamma_multiply(0.4);
+                }
+                bp.rect_filled(r, 5.0, col);
+
+                // bayangan fade in/out
+                let shade = Color32::from_black_alpha(110);
+                if c.fade_in > 0.0 {
+                    let fw = (c.fade_in * self.zoom).min(r.width());
+                    bp.add(Shape::convex_polygon(
+                        vec![r.left_top(), Pos2::new(r.left() + fw, r.top()), r.left_bottom()],
+                        shade,
+                        Stroke::NONE,
+                    ));
+                }
+                if c.fade_out > 0.0 {
+                    let fw = (c.fade_out * self.zoom).min(r.width());
+                    bp.add(Shape::convex_polygon(
+                        vec![r.right_top(), Pos2::new(r.right() - fw, r.top()), r.right_bottom()],
+                        shade,
+                        Stroke::NONE,
+                    ));
+                }
+
                 bp.rect_stroke(
                     r,
                     5.0,
@@ -686,13 +513,16 @@ impl Timeline {
                     ),
                 );
                 let tp = bp.with_clip_rect(r.intersect(body));
+                let label = if c.kind == Kind::Text && !c.text.is_empty() { c.text.replace('\n', " ") } else { c.name.clone() };
+                let label = if (c.speed - 1.0).abs() > 0.01 { format!("{label}  {:.2}x", c.speed) } else { label };
                 tp.text(
-                    Pos2::new(r.left().max(body.left()) + 10.0, r.center().y),
+                    Pos2::new(r.left().max(body.left()) + 10.0, r.center().y - 3.0),
                     Align2::LEFT_CENTER,
-                    &c.name,
+                    label,
                     FontId::proportional(12.0),
                     Color32::WHITE,
                 );
+
                 if sel {
                     let hw = 8.0_f32.min(r.width() * 0.3);
                     for hr in [
@@ -701,11 +531,29 @@ impl Timeline {
                     ] {
                         bp.rect_filled(hr, 3.0, Color32::from_white_alpha(235));
                     }
+                    // penanda keyframe
+                    for kt in c.all_key_times() {
+                        let cx = g.x(c.start + kt);
+                        let cy = r.bottom() - 7.0;
+                        if cx < r.left() - 1.0 || cx > r.right() + 1.0 {
+                            continue;
+                        }
+                        bp.add(Shape::convex_polygon(
+                            vec![
+                                Pos2::new(cx, cy - 5.0),
+                                Pos2::new(cx + 5.0, cy),
+                                Pos2::new(cx, cy + 5.0),
+                                Pos2::new(cx - 5.0, cy),
+                            ],
+                            Color32::from_rgb(255, 214, 80),
+                            Stroke::new(1.0, Color32::BLACK),
+                        ));
+                    }
                 }
             }
         }
 
-        if self.tracks.iter().all(|t| t.clips.is_empty()) {
+        if self.p.tracks.iter().all(|t| t.clips.is_empty()) {
             bp.text(
                 Pos2::new(body.center().x, body.top() + RULER_H + (body.height() - RULER_H) / 2.0),
                 Align2::CENTER_CENTER,
@@ -725,7 +573,7 @@ impl Timeline {
         }
 
         // playhead
-        let px = g.x(self.playhead);
+        let px = g.x(self.p.playhead);
         bp.line_segment(
             [Pos2::new(px, rect.top()), Pos2::new(px, rect.bottom())],
             Stroke::new(2.0, PLAYHEAD),
@@ -741,26 +589,23 @@ impl Timeline {
         ));
 
         // kolom header track (di atas konten yang tergeser)
-        painter.rect_filled(
-            Rect::from_min_size(rect.min, Vec2::new(HEADER_W, rect.height())),
-            0.0,
-            HEADER,
-        );
-        for (i, tr) in self.tracks.iter().enumerate() {
+        painter.rect_filled(Rect::from_min_size(rect.min, Vec2::new(HEADER_W, rect.height())), 0.0, HEADER);
+        for (i, tr) in self.p.tracks.iter().enumerate() {
             let y = g.track_top(i);
             let badge = Rect::from_min_size(
-                Pos2::new(rect.left() + 6.0, y + 4.0),
-                Vec2::new(HEADER_W - 12.0, g.track_h - 8.0),
+                Pos2::new(rect.left() + 5.0, y + 3.0),
+                Vec2::new(HEADER_W - 10.0, g.track_h - 6.0),
             );
-            painter.rect_filled(badge, 5.0, if tr.audio { AUDIO } else { VIDEO }.gamma_multiply(0.55));
+            let base = if tr.audio { AUDIO } else { VIDEO };
+            painter.rect_filled(badge, 5.0, base.gamma_multiply(if tr.off { 0.2 } else { 0.55 }));
+            let label = if tr.off { format!("{} off", tr.name) } else { tr.name.clone() };
             painter.text(
                 badge.center(),
                 Align2::CENTER_CENTER,
-                &tr.name,
-                FontId::proportional(13.0),
-                Color32::WHITE,
+                label,
+                FontId::proportional(if tr.off { 10.5 } else { 13.0 }),
+                if tr.off { Color32::from_gray(150) } else { Color32::WHITE },
             );
         }
-        let _ = n;
     }
 }

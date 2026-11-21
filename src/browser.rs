@@ -1,6 +1,6 @@
 use crate::platform;
 use crate::theme::*;
-use crate::timeline::{Kind, MediaItem};
+use crate::model::{Kind, MediaItem};
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, ScrollArea, Sense, Vec2};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -186,7 +186,7 @@ impl Browser {
                         p.rect_filled(rect, 4.0, bg);
                         let tag = match (e.is_dir, e.kind) {
                             (true, _) => Color32::from_rgb(205, 170, 80),
-                            (_, Some(k)) => k.color(),
+                            (_, Some(k)) => kind_color(k),
                             _ => Color32::GRAY,
                         };
                         p.rect_filled(

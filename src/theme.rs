@@ -1,3 +1,4 @@
+use crate::model::Kind;
 use egui::{Color32, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2};
 
 pub const ACCENT: Color32 = Color32::from_rgb(45, 140, 235);
@@ -9,6 +10,7 @@ pub const TEXT_DIM: Color32 = Color32::from_rgb(150, 150, 150);
 pub const VIDEO: Color32 = Color32::from_rgb(72, 118, 190);
 pub const AUDIO: Color32 = Color32::from_rgb(52, 140, 104);
 pub const IMAGE: Color32 = Color32::from_rgb(150, 100, 190);
+pub const TEXTC: Color32 = Color32::from_rgb(214, 150, 60);
 pub const PLAYHEAD: Color32 = Color32::from_rgb(235, 70, 70);
 
 pub fn apply(ctx: &egui::Context) {
@@ -136,4 +138,13 @@ pub fn icon_button(ui: &mut Ui, rect: Rect, id: &str, icon: Icon, highlight: boo
         }
     }
     resp
+}
+
+pub fn kind_color(k: Kind) -> Color32 {
+    match k {
+        Kind::Video => VIDEO,
+        Kind::Audio => AUDIO,
+        Kind::Image => IMAGE,
+        Kind::Text => TEXTC,
+    }
 }

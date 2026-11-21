@@ -8,6 +8,7 @@ pub struct AudioClip {
     /// Posisi di file sumber (detik). Negatif = belum mulai, akan mulai dalam -pos detik.
     pub pos: f64,
     pub volume: f32,
+    pub speed: f32,
 }
 
 #[derive(Clone)]
@@ -34,7 +35,7 @@ mod imp {
     use winit::platform::android::activity::AndroidApp;
 
     static APP: OnceLock<AndroidApp> = OnceLock::new();
-    static FRAME: Mutex<Option<VideoFrame>> = Mutex::new(None);
+    static FRAMES: Mutex<Vec<VideoFrame>> = Mutex::new(Vec::new());
 
     pub fn init(app: AndroidApp) {
         let _ = APP.set(app);
@@ -64,11 +65,37 @@ mod imp {
         }
     }
 
-    static VIDEO_BOX: OnceLock<Mailbox<VideoReq>> = OnceLock::new();
+    struct VQueue {
+        q: Mutex<Vec<VideoReq>>,
+        cv: Condvar,
+    }
+
+    impl VQueue {
+        fn push(&self, r: VideoReq) {
+            let mut g = self.q.lock().unwrap();
+            g.retain(|o| o.path != r.path);
+            g.push(r);
+            drop(g);
+            self.cv.notify_one();
+        }
+        fn pop_timeout(&self, d: Duration) -> Option<VideoReq> {
+            let mut g = self.q.lock().unwrap();
+            if g.is_empty() {
+                g = self.cv.wait_timeout(g, d).unwrap().0;
+            }
+            if g.is_empty() {
+                None
+            } else {
+                Some(g.remove(0))
+            }
+        }
+    }
+
+    static VIDEO_BOX: OnceLock<VQueue> = OnceLock::new();
     static AUDIO_BOX: OnceLock<Mailbox<(bool, Vec<AudioClip>)>> = OnceLock::new();
 
-    fn video_box() -> &'static Mailbox<VideoReq> {
-        VIDEO_BOX.get_or_init(Mailbox::new)
+    fn video_box() -> &'static VQueue {
+        VIDEO_BOX.get_or_init(|| VQueue { q: Mutex::new(Vec::new()), cv: Condvar::new() })
     }
     fn audio_box() -> &'static Mailbox<(bool, Vec<AudioClip>)> {
         AUDIO_BOX.get_or_init(Mailbox::new)
@@ -238,11 +265,11 @@ mod imp {
     }
 
     pub fn video_request(req: VideoReq) {
-        video_box().put(req);
+        video_box().push(req);
     }
 
-    pub fn video_take() -> Option<VideoFrame> {
-        FRAME.lock().unwrap().take()
+    pub fn video_take() -> Vec<VideoFrame> {
+        std::mem::take(&mut *FRAMES.lock().unwrap())
     }
 
     // ---------- worker video ----------
@@ -252,14 +279,17 @@ mod imp {
         let mut cache: HashMap<String, GlobalRef> = HashMap::new();
         let mb = video_box();
         loop {
-            let Some(req) = mb.take_timeout(Duration::from_secs(30)) else { continue };
+            let Some(req) = mb.pop_timeout(Duration::from_secs(30)) else { continue };
             if cache.len() > 4 {
                 cache.clear();
             }
             let res = env.with_local_frame(48, |env| decode(env, &mut cache, &req));
             clear_exc(&mut env);
             if let Ok(Some(frame)) = res {
-                *FRAME.lock().unwrap() = Some(frame);
+                let mut g = FRAMES.lock().unwrap();
+                g.retain(|f| f.path != frame.path);
+                g.push(frame);
+                drop(g);
                 ctx.request_repaint();
             }
         }
@@ -382,6 +412,7 @@ mod imp {
         positioned: bool,
         last_seek: Instant,
         vol: f32,
+        speed: f32,
     }
 
     fn audio_worker(vm: JavaVM) {
@@ -419,7 +450,7 @@ mod imp {
             env.call_method(&mp, "prepare", "()V", &[])?;
             let dur_ms = env.call_method(&mp, "getDuration", "()I", &[])?.i()?;
             let obj = env.new_global_ref(&mp)?;
-            Ok(Pl { obj, dur_ms, positioned: false, last_seek: Instant::now().checked_sub(Duration::from_secs(5)).unwrap_or_else(Instant::now), vol: -1.0 })
+            Ok(Pl { obj, dur_ms, positioned: false, last_seek: Instant::now().checked_sub(Duration::from_secs(5)).unwrap_or_else(Instant::now), vol: -1.0, speed: 1.0 })
         })();
         match r {
             Ok(p) => Some(p),
@@ -470,6 +501,23 @@ mod imp {
                 p.vol = c.volume;
             }
 
+            if (p.speed - c.speed).abs() > 0.001 {
+                let sp = c.speed.clamp(0.5, 2.0);
+                let r: jni::errors::Result<()> = (|| {
+                    let pp = env.new_object("android/media/PlaybackParams", "()V", &[])?;
+                    env.call_method(&pp, "setSpeed", "(F)Landroid/media/PlaybackParams;", &[JValue::Float(sp)])?;
+                    env.call_method(&p.obj, "setPlaybackParams", "(Landroid/media/PlaybackParams;)V", &[JValue::Object(&pp)])?;
+                    Ok(())
+                })();
+                if r.is_err() {
+                    clear_exc(env);
+                }
+                p.speed = c.speed;
+                if !*playing {
+                    call_v(env, &p.obj, "pause");
+                }
+            }
+
             let past_end = p.dur_ms > 0 && target >= p.dur_ms - 30;
             if *playing && !is_playing && !past_end {
                 call_v(env, &p.obj, "start");
@@ -497,8 +545,8 @@ mod stub {
     pub fn av_init(_ctx: &egui::Context) {}
     pub fn audio_sync(_playing: bool, _clips: Vec<AudioClip>) {}
     pub fn video_request(_req: VideoReq) {}
-    pub fn video_take() -> Option<VideoFrame> {
-        None
+    pub fn video_take() -> Vec<VideoFrame> {
+        Vec::new()
     }
 }
 
