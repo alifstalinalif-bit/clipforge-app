@@ -8,6 +8,7 @@ pub struct AudioClip {
     /// Posisi di file sumber (detik). Negatif = belum mulai, akan mulai dalam -pos detik.
     pub pos: f64,
     pub volume: f32,
+    pub pan: f32, // -1 kiri .. 1 kanan
     pub speed: f32,
 }
 
@@ -412,6 +413,7 @@ mod imp {
         positioned: bool,
         last_seek: Instant,
         vol: f32,
+        pan: f32,
         speed: f32,
     }
 
@@ -450,7 +452,7 @@ mod imp {
             env.call_method(&mp, "prepare", "()V", &[])?;
             let dur_ms = env.call_method(&mp, "getDuration", "()I", &[])?.i()?;
             let obj = env.new_global_ref(&mp)?;
-            Ok(Pl { obj, dur_ms, positioned: false, last_seek: Instant::now().checked_sub(Duration::from_secs(5)).unwrap_or_else(Instant::now), vol: -1.0, speed: 1.0 })
+            Ok(Pl { obj, dur_ms, positioned: false, last_seek: Instant::now().checked_sub(Duration::from_secs(5)).unwrap_or_else(Instant::now), vol: -1.0, pan: 0.0, speed: 1.0 })
         })();
         match r {
             Ok(p) => Some(p),
@@ -494,11 +496,14 @@ mod imp {
                 p.last_seek = Instant::now();
             }
 
-            if (p.vol - c.volume).abs() > 0.001 {
+            if (p.vol - c.volume).abs() > 0.001 || (p.pan - c.pan).abs() > 0.001 {
                 let v = c.volume.clamp(0.0, 1.0);
-                let _ = env.call_method(&p.obj, "setVolume", "(FF)V", &[JValue::Float(v), JValue::Float(v)]);
+                let pan = c.pan.clamp(-1.0, 1.0);
+                let (l, r) = (v * (1.0 - pan.max(0.0)), v * (1.0 + pan.min(0.0)));
+                let _ = env.call_method(&p.obj, "setVolume", "(FF)V", &[JValue::Float(l), JValue::Float(r)]);
                 clear_exc(env);
                 p.vol = c.volume;
+                p.pan = c.pan;
             }
 
             if (p.speed - c.speed).abs() > 0.001 {

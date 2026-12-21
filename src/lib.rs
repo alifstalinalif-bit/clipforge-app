@@ -1,17 +1,20 @@
 mod browser;
 mod decoder;
+mod grade;
+mod inspector;
 mod model;
 mod platform;
+mod pool;
+mod preview;
+mod scopes;
 mod theme;
 mod timeline;
+mod widgets;
 
 use browser::Browser;
 use decoder::{Engine, Fx, LayerReq};
-use egui::{
-    Align2, Color32, FontId, Frame, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke,
-    TextureHandle, TextureOptions, Vec2,
-};
-use model::{Anim, Clip, Kind, MediaItem, Project, FPS};
+use egui::{Align2, Color32, Frame, Margin, RichText, TextureHandle, TextureOptions, Vec2};
+use model::{Kind, MediaItem, Project, FPS};
 use platform::{AudioClip, VideoReq};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -19,24 +22,68 @@ use theme::*;
 use timeline::Timeline;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Drawer {
+pub(crate) enum PoolTab {
     Media,
-    Edit,
-    Closed,
+    Text,
+    Solid,
+    Looks,
+    Trans,
 }
 
-/// Satu layer yang digambar di monitor.
-struct Item {
-    id: u64,
-    kind: Kind,
-    tex: Option<(egui::TextureId, [usize; 2])>,
-    text: String,
-    color: [u8; 3],
-    font: f32,
-    center: Vec2, // offset dari tengah monitor (piksel)
-    scale: f32,
-    rot: f32,
-    opacity: f32,
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum InsTab {
+    Video,
+    Audio,
+    Color,
+    Effects,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Aspect {
+    W16x9,
+    V9x16,
+    Square,
+    P4x5,
+    W21x9,
+}
+
+impl Aspect {
+    pub const ALL: [Aspect; 5] = [Aspect::W16x9, Aspect::V9x16, Aspect::Square, Aspect::P4x5, Aspect::W21x9];
+    pub fn ratio(self) -> f32 {
+        match self {
+            Aspect::W16x9 => 16.0 / 9.0,
+            Aspect::V9x16 => 9.0 / 16.0,
+            Aspect::Square => 1.0,
+            Aspect::P4x5 => 4.0 / 5.0,
+            Aspect::W21x9 => 21.0 / 9.0,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Aspect::W16x9 => "16:9",
+            Aspect::V9x16 => "9:16",
+            Aspect::Square => "1:1",
+            Aspect::P4x5 => "4:5",
+            Aspect::W21x9 => "21:9",
+        }
+    }
+    /// Resolusi keluaran (sisi pendek 720).
+    pub fn size(self) -> (u32, u32) {
+        let r = self.ratio();
+        if r >= 1.0 {
+            (((720.0 * r) / 2.0).round() as u32 * 2, 720)
+        } else {
+            (720, ((720.0 / r) / 2.0).round() as u32 * 2)
+        }
+    }
+}
+
+/// Data scopes dari frame video terakhir.
+pub(crate) struct ScopeData {
+    serial: u64,
+    hist: scopes::Hist,
+    grid: Vec<u32>,
+    max: u32,
 }
 
 pub struct ClipForge {
@@ -44,7 +91,16 @@ pub struct ClipForge {
     media: Vec<MediaItem>,
     browser: Browser,
     playing: bool,
-    drawer: Drawer,
+    pool_open: bool,
+    ins_open: bool,
+    pool_tab: PoolTab,
+    ins: InsTab,
+    aspect: Aspect,
+    safe: bool,
+    grid: bool,
+    scopes: bool,
+    scope: Option<ScopeData>,
+    export_open: bool,
     status: String,
     status_until: f64,
     last_immersive: f64,
@@ -54,95 +110,6 @@ pub struct ClipForge {
     fb_req: HashMap<String, i64>,
     editing_text: bool,
     shift: bool,
-}
-
-fn quad_corners(center: Pos2, size: Vec2, rot_deg: f32) -> [Pos2; 4] {
-    let (s, c) = rot_deg.to_radians().sin_cos();
-    let (hw, hh) = (size.x / 2.0, size.y / 2.0);
-    let pts = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)];
-    let mut out = [Pos2::ZERO; 4];
-    for (i, (x, y)) in pts.iter().enumerate() {
-        out[i] = Pos2::new(center.x + x * c - y * s, center.y + x * s + y * c);
-    }
-    out
-}
-
-fn draw_quad(p: &egui::Painter, tex: egui::TextureId, corners: [Pos2; 4], tint: Color32) {
-    let uvs = [Pos2::new(0.0, 0.0), Pos2::new(1.0, 0.0), Pos2::new(1.0, 1.0), Pos2::new(0.0, 1.0)];
-    let mut mesh = egui::epaint::Mesh::with_texture(tex);
-    for (pos, uv) in corners.iter().zip(uvs) {
-        mesh.vertices.push(egui::epaint::Vertex { pos: *pos, uv, color: tint });
-    }
-    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-    p.add(Shape::mesh(mesh));
-}
-
-fn fmt_dur(d: f64) -> String {
-    let s = d.round() as u64;
-    format!("{}:{:02}", s / 60, s % 60)
-}
-
-/// Baris properti beranimasi: nilai, tombol keyframe. Mengembalikan (mulai_edit, berubah).
-fn anim_row(
-    ui: &mut egui::Ui,
-    label: &str,
-    a: &mut Anim,
-    lt: f64,
-    ease: bool,
-    mul: f32,
-    range: std::ops::RangeInclusive<f32>,
-    speed: f64,
-    suffix: &str,
-) -> (bool, bool) {
-    let mut began = false;
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.add_sized([62.0, 20.0], egui::Label::new(label));
-        let mut v = a.value(lt, ease) * mul;
-        let r = ui.add(egui::DragValue::new(&mut v).speed(speed).range(range).suffix(suffix));
-        began |= r.drag_started() || r.gained_focus();
-        if r.changed() {
-            a.set_at(lt, v / mul);
-            changed = true;
-        }
-        // tombol keyframe (belah ketupat)
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::click());
-        let has = a.key_at(lt).is_some();
-        let c = rect.center();
-        let pts = vec![
-            Pos2::new(c.x, c.y - 7.0),
-            Pos2::new(c.x + 7.0, c.y),
-            Pos2::new(c.x, c.y + 7.0),
-            Pos2::new(c.x - 7.0, c.y),
-        ];
-        let fill = if has { Color32::from_rgb(255, 214, 80) } else if a.animated() { Color32::from_gray(90) } else { Color32::from_gray(55) };
-        ui.painter().add(Shape::convex_polygon(pts, fill, Stroke::new(1.0, Color32::from_gray(140))));
-        if resp.clicked() {
-            began = true;
-            a.toggle_key(lt, ease);
-            changed = true;
-        }
-    });
-    (began, changed)
-}
-
-fn plain_row(
-    ui: &mut egui::Ui,
-    label: &str,
-    v: &mut f32,
-    range: std::ops::RangeInclusive<f32>,
-    speed: f64,
-    suffix: &str,
-) -> (bool, bool) {
-    let mut began = false;
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.add_sized([62.0, 20.0], egui::Label::new(label));
-        let r = ui.add(egui::DragValue::new(v).speed(speed).range(range).suffix(suffix));
-        began |= r.drag_started() || r.gained_focus();
-        changed |= r.changed();
-    });
-    (began, changed)
 }
 
 impl ClipForge {
@@ -155,7 +122,16 @@ impl ClipForge {
             media: vec![],
             browser: Browser::new(),
             playing: false,
-            drawer: Drawer::Media,
+            pool_open: true,
+            ins_open: true,
+            pool_tab: PoolTab::Media,
+            ins: InsTab::Video,
+            aspect: Aspect::W16x9,
+            safe: false,
+            grid: false,
+            scopes: false,
+            scope: None,
+            export_open: false,
             status: String::new(),
             status_until: 0.0,
             last_immersive: 0.0,
@@ -168,12 +144,12 @@ impl ClipForge {
         }
     }
 
-    fn say(&mut self, ctx: &egui::Context, msg: String) {
+    pub(crate) fn say(&mut self, ctx: &egui::Context, msg: String) {
         self.status = msg;
         self.status_until = ctx.input(|i| i.time) + 3.0;
     }
 
-    fn toggle_play(&mut self) {
+    pub(crate) fn toggle_play(&mut self) {
         let dur = self.tl.p.duration();
         if dur <= 0.0 {
             return;
@@ -184,8 +160,8 @@ impl ClipForge {
         self.playing = !self.playing;
     }
 
-    fn clip_fx(c: &Clip) -> Fx {
-        Fx { brightness: c.bright, contrast: c.contrast, saturation: c.sat }
+    fn clip_fx(c: &model::Clip) -> Fx {
+        c.grade
     }
 
     /// Hubungkan timeline ke decoder native, decoder cadangan (gambar), dan pemutar audio.
@@ -206,6 +182,7 @@ impl ClipForge {
         let layers = self.tl.p.visual_layers(t);
         let mut reqs: Vec<LayerReq> = vec![];
         let mut keep: HashSet<u64> = HashSet::new();
+        let mut top_frame: Option<std::sync::Arc<decoder::Frame>> = None;
 
         for &(ti, ci) in &layers {
             let c = &self.tl.p.tracks[ti].clips[ci];
@@ -224,10 +201,11 @@ impl ClipForge {
                             key: c.id,
                             path: c.path.clone(),
                             t: st,
-                            playing: self.playing,
+                            playing: self.playing && !c.freeze,
                             fx: Self::clip_fx(c),
                         });
                         if let Some(fr) = self.engine.frame_for(c.id, st) {
+                            top_frame = Some(fr.clone());
                             let need = self.layer_tex.get(&c.id).map_or(true, |(_, s)| *s != fr.serial);
                             if need {
                                 let img = egui::ColorImage::from_rgba_unmultiplied([fr.w, fr.h], &fr.rgba);
@@ -255,6 +233,20 @@ impl ClipForge {
             }
         }
 
+        // scopes dihitung hanya saat panel scopes dibuka dan frame berganti
+        if self.scopes {
+            match top_frame {
+                Some(fr) => {
+                    if self.scope.as_ref().map_or(true, |s| s.serial != fr.serial) {
+                        let hist = scopes::histogram(&fr.rgba);
+                        let (grid, max) = scopes::waveform(&fr.rgba, fr.w, fr.h, inspector::SCOPE_COLS, inspector::SCOPE_ROWS);
+                        self.scope = Some(ScopeData { serial: fr.serial, hist, grid, max });
+                    }
+                }
+                None => self.scope = None,
+            }
+        }
+
         // siapkan decoder untuk clip yang akan mulai < 1,5 detik lagi (potongan tidak tersendat)
         for (ti, ci) in self.tl.p.upcoming_visuals(t, 1.5) {
             let c = &self.tl.p.tracks[ti].clips[ci];
@@ -274,15 +266,18 @@ impl ClipForge {
         self.engine.set_layers(reqs);
         self.layer_tex.retain(|k, _| keep.contains(k));
 
-        // audio: clip aktif + yang mulai < 1 detik lagi
+        // audio: clip aktif + yang mulai < 1 detik lagi (mute / solo ikut dihitung)
         let mut ac: Vec<AudioClip> = vec![];
-        for tr in self.tl.p.tracks.iter().filter(|tr| tr.audio && !tr.off) {
+        for (ti, tr) in self.tl.p.tracks.iter().enumerate() {
+            if !tr.audio || !self.tl.p.audible(ti) {
+                continue;
+            }
             for c in &tr.clips {
                 let volume = c.volume_at(t);
                 if c.contains(t) {
-                    ac.push(AudioClip { id: c.id, path: c.path.clone(), pos: c.src_time(t), volume, speed: c.speed });
+                    ac.push(AudioClip { id: c.id, path: c.path.clone(), pos: c.src_time(t), volume, pan: c.pan, speed: c.speed });
                 } else if c.start > t && c.start - t < 1.0 {
-                    ac.push(AudioClip { id: c.id, path: c.path.clone(), pos: -(c.start - t), volume, speed: c.speed });
+                    ac.push(AudioClip { id: c.id, path: c.path.clone(), pos: -(c.start - t), volume, pan: c.pan, speed: c.speed });
                 }
             }
         }
@@ -291,238 +286,105 @@ impl ClipForge {
 
     // ---------------- UI ----------------
 
+    fn rail(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("rail")
+            .exact_width(42.0)
+            .resizable(false)
+            .frame(Frame::none().fill(RAIL).inner_margin(Margin::symmetric(5.0, 8.0)))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(0.0, 10.0);
+                let sz = Vec2::new(32.0, 32.0);
+                if glyph_button(ui, sz, "rail_pool", Glyph::Folder, self.pool_open, true).on_hover_text("Media Pool").clicked() {
+                    self.pool_open = !self.pool_open;
+                }
+                if glyph_button(ui, sz, "rail_ins", Glyph::Sliders, self.ins_open, true).on_hover_text("Inspector").clicked() {
+                    self.ins_open = !self.ins_open;
+                }
+                if glyph_button(ui, sz, "rail_scope", Glyph::Wave, self.scopes, true).on_hover_text("Scopes (di tab Warna)").clicked() {
+                    self.scopes = !self.scopes;
+                    if self.scopes {
+                        self.ins_open = true;
+                        self.ins = InsTab::Color;
+                    }
+                }
+            });
+    }
+
     fn top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top")
-            .exact_height(38.0)
-            .frame(Frame::none().fill(HEADER).inner_margin(Margin::symmetric(8.0, 4.0)))
+            .exact_height(40.0)
+            .frame(Frame::none().fill(Color32::from_rgb(27, 28, 32)).inner_margin(Margin::symmetric(10.0, 5.0)))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.label(RichText::new("CLIP FORGE").strong().size(14.0).color(ACCENT));
-                    ui.separator();
-                    if ui.selectable_label(self.drawer == Drawer::Media, "Media").clicked() {
-                        self.drawer = if self.drawer == Drawer::Media { Drawer::Closed } else { Drawer::Media };
-                    }
-                    if ui.selectable_label(self.drawer == Drawer::Edit, "Edit").clicked() {
-                        self.drawer = if self.drawer == Drawer::Edit { Drawer::Closed } else { Drawer::Edit };
-                    }
-                    ui.separator();
-                    if primary_button(ui, "+ Import").clicked() {
-                        self.browser.open();
-                    }
-                    if ui.button("+ Teks").clicked() {
-                        self.tl.p.add_text();
-                        self.drawer = Drawer::Edit;
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(28.0, 22.0), egui::Sense::hover());
+                    ui.painter().rect_filled(r, 6.0, BLUE);
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, "CF", egui::FontId::proportional(12.0), Color32::WHITE);
+                    ui.label(RichText::new("CLIP FORGE").strong().size(13.5));
+                    if !self.status.is_empty() {
+                        ui.separator();
+                        ui.label(RichText::new(&self.status).color(Color32::from_rgb(255, 210, 90)));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.monospace(Project::timecode(self.tl.p.duration()));
-                        if !self.status.is_empty() {
-                            ui.separator();
-                            ui.label(RichText::new(&self.status).color(Color32::from_rgb(255, 210, 90)));
+                        if primary_button(ui, "Export").clicked() {
+                            self.export_open = true;
+                        }
+                        let cur = self.aspect;
+                        ui.menu_button(cur.label(), |ui| {
+                            for a in Aspect::ALL {
+                                if ui.selectable_label(self.aspect == a, a.label()).clicked() {
+                                    self.aspect = a;
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        if chip(ui, "Grid", self.grid).clicked() {
+                            self.grid = !self.grid;
+                        }
+                        if chip(ui, "Aman", self.safe).clicked() {
+                            self.safe = !self.safe;
+                        }
+                        let sz = Vec2::new(32.0, 26.0);
+                        if glyph_button(ui, sz, "redo", Glyph::Redo, false, self.tl.p.can_redo()).clicked() {
+                            self.tl.p.redo();
+                        }
+                        if glyph_button(ui, sz, "undo", Glyph::Undo, false, self.tl.p.can_undo()).clicked() {
+                            self.tl.p.undo();
                         }
                     });
                 });
             });
     }
 
-    fn drawer_panel(&mut self, ctx: &egui::Context) {
-        if self.drawer == Drawer::Closed {
+    fn export_window(&mut self, ctx: &egui::Context) {
+        if !self.export_open {
             return;
         }
-        let w = (ctx.screen_rect().width() * 0.28).clamp(210.0, 300.0);
-        egui::SidePanel::left("drawer")
-            .exact_width(w)
+        let (w, h) = self.aspect.size();
+        let (a, b) = self.tl.p.export_range();
+        let mut open = true;
+        egui::Window::new("Export")
+            .open(&mut open)
+            .collapsible(false)
             .resizable(false)
-            .frame(Frame::none().fill(PANEL).inner_margin(Margin::same(8.0)))
-            .show(ctx, |ui| match self.drawer {
-                Drawer::Media => self.media_ui(ui),
-                Drawer::Edit => self.inspector_ui(ui),
-                Drawer::Closed => {}
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(format!("Rasio {}  ·  {}x{}  ·  {} fps", self.aspect.label(), w, h, FPS as u32));
+                ui.label(format!(
+                    "Rentang: {} - {}  ({})",
+                    Project::timecode(a),
+                    Project::timecode(b),
+                    if self.tl.p.range().is_some() { "In/Out" } else { "seluruh proyek" }
+                ));
+                ui.add_space(6.0);
+                ui.label(RichText::new("Render MP4 belum aktif di build ini.").color(Color32::from_rgb(255, 210, 90)));
+                ui.label(RichText::new("Fitur editing sudah lengkap; encoder MP4 menyusul\nsetelah build ini terkonfirmasi jalan di HP-mu.").small().color(TEXT_DIM));
+                ui.add_space(6.0);
+                if primary_button(ui, "Tutup").clicked() {
+                    self.export_open = false;
+                }
             });
-    }
-
-    fn media_ui(&mut self, ui: &mut egui::Ui) {
-        panel_title(ui, "MEDIA");
-        if self.media.is_empty() {
-            ui.add_space(6.0);
-            ui.weak("Belum ada media.");
-            ui.weak("Tap + Import di atas.");
-        }
-        let mut add: Option<usize> = None;
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for (i, m) in self.media.iter().enumerate() {
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::hover());
-                let add_rect = Rect::from_min_size(Pos2::new(rect.right() - 42.0, rect.top()), Vec2::new(42.0, 40.0));
-                let add_resp = ui.interact(add_rect, ui.id().with(("add", i)), Sense::click());
-                let p = ui.painter_at(rect);
-                p.rect_filled(rect, 6.0, Color32::from_gray(44));
-                p.rect_filled(Rect::from_min_size(rect.left_top(), Vec2::new(5.0, rect.height())), 2.0, kind_color(m.kind));
-                let text_clip = Rect::from_min_max(rect.min, Pos2::new(add_rect.left() - 2.0, rect.max.y));
-                let tp = p.with_clip_rect(text_clip);
-                tp.text(Pos2::new(rect.left() + 13.0, rect.top() + 13.0), Align2::LEFT_CENTER, &m.name, FontId::proportional(12.5), Color32::WHITE);
-                let sub = if m.kind == Kind::Image {
-                    "Gambar".to_string()
-                } else {
-                    format!("{}  {}", m.kind.label(), fmt_dur(m.duration))
-                };
-                tp.text(Pos2::new(rect.left() + 13.0, rect.top() + 29.0), Align2::LEFT_CENTER, sub, FontId::proportional(10.0), TEXT_DIM);
-                let br = add_rect.shrink2(Vec2::new(5.0, 6.0));
-                let col = if add_resp.is_pointer_button_down_on() { Color32::from_rgb(30, 100, 180) } else { ACCENT };
-                p.rect_filled(br, 6.0, col);
-                p.text(br.center(), Align2::CENTER_CENTER, "+", FontId::proportional(18.0), Color32::WHITE);
-                if add_resp.clicked() {
-                    add = Some(i);
-                }
-                ui.add_space(3.0);
-            }
-        });
-        if let Some(i) = add {
-            let m = self.media[i].clone();
-            self.tl.p.add_media(&m);
-        }
-    }
-
-    fn inspector_ui(&mut self, ui: &mut egui::Ui) {
-        panel_title(ui, "EFFECT CONTROLS");
-        let Some(sel) = self.tl.p.selected else {
-            ui.add_space(6.0);
-            ui.weak("Tap sebuah clip di timeline");
-            ui.weak("untuk mengedit propertinya.");
-            return;
-        };
-        let Some(orig) = self.tl.p.clip(sel).cloned() else { return };
-        let mut c = orig;
-        let lt = c.local(self.tl.p.playhead).clamp(0.0, c.len);
-        let ease = c.ease;
-        let mut began = false;
-        let mut changed = false;
-        let mut open_text = false;
-
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.label(RichText::new(if c.kind == Kind::Text { "Teks" } else { c.name.as_str() }).strong());
-            ui.label(RichText::new(c.kind.label()).small().color(kind_color(c.kind)));
-            if c.link != 0 {
-                ui.label(RichText::new("Video + audio terhubung").small().color(TEXT_DIM));
-            }
-            ui.add_space(4.0);
-
-            if c.kind == Kind::Text {
-                egui::CollapsingHeader::new("Teks").default_open(true).show(ui, |ui| {
-                    ui.label(RichText::new(&c.text).size(13.0));
-                    if ui.button("Ubah teks...").clicked() {
-                        open_text = true;
-                    }
-                    let (b, ch) = plain_row(ui, "Ukuran", &mut c.font, 0.03..=0.5, 0.002, "");
-                    began |= b;
-                    changed |= ch;
-                    ui.horizontal(|ui| {
-                        ui.add_sized([62.0, 20.0], egui::Label::new("Warna"));
-                        let r = ui.color_edit_button_srgb(&mut c.color);
-                        began |= r.drag_started() || r.clicked();
-                        changed |= r.changed();
-                    });
-                });
-            }
-
-            if c.kind != Kind::Audio {
-                egui::CollapsingHeader::new("Transform").default_open(true).show(ui, |ui| {
-                    ui.label(RichText::new("Tap belah ketupat untuk keyframe").small().color(TEXT_DIM));
-                    let (b, ch) = anim_row(ui, "Posisi X", &mut c.pos_x, lt, ease, 100.0, -200.0..=200.0, 0.5, " %");
-                    began |= b;
-                    changed |= ch;
-                    let (b, ch) = anim_row(ui, "Posisi Y", &mut c.pos_y, lt, ease, 100.0, -200.0..=200.0, 0.5, " %");
-                    began |= b;
-                    changed |= ch;
-                    let (b, ch) = anim_row(ui, "Skala", &mut c.scale, lt, ease, 100.0, 5.0..=800.0, 1.0, " %");
-                    began |= b;
-                    changed |= ch;
-                    let (b, ch) = anim_row(ui, "Rotasi", &mut c.rot, lt, ease, 1.0, -720.0..=720.0, 0.5, " °");
-                    began |= b;
-                    changed |= ch;
-                    let (b, ch) = anim_row(ui, "Opacity", &mut c.opacity, lt, ease, 100.0, 0.0..=100.0, 0.5, " %");
-                    began |= b;
-                    changed |= ch;
-                    let r = ui.checkbox(&mut c.ease, "Ease (gerakan halus)");
-                    began |= r.clicked();
-                    changed |= r.changed();
-                });
-            }
-
-            egui::CollapsingHeader::new("Waktu").default_open(true).show(ui, |ui| {
-                let mut st = c.start as f32;
-                let (b, ch) = plain_row(ui, "Mulai", &mut st, 0.0..=36000.0, 0.05, " s");
-                began |= b;
-                if ch {
-                    c.start = st as f64;
-                    changed = true;
-                }
-                let max = (c.max_len().min(36000.0)) as f32;
-                let mut len = c.len as f32;
-                let (b, ch) = plain_row(ui, "Durasi", &mut len, 0.1..=max.max(0.1), 0.05, " s");
-                began |= b;
-                if ch {
-                    c.len = len as f64;
-                    changed = true;
-                }
-                if c.kind == Kind::Video || c.kind == Kind::Audio {
-                    let mut sp = c.speed;
-                    let (b, ch) = plain_row(ui, "Kecepatan", &mut sp, 0.25..=4.0, 0.01, " x");
-                    began |= b;
-                    if ch {
-                        c.set_speed(sp);
-                        changed = true;
-                    }
-                }
-                let (b, ch) = plain_row(ui, "Fade in", &mut c.fade_in, 0.0..=5.0, 0.05, " s");
-                began |= b;
-                changed |= ch;
-                let (b, ch) = plain_row(ui, "Fade out", &mut c.fade_out, 0.0..=5.0, 0.05, " s");
-                began |= b;
-                changed |= ch;
-            });
-
-            if c.kind == Kind::Audio || c.kind == Kind::Video {
-                egui::CollapsingHeader::new("Audio").default_open(c.kind == Kind::Audio).show(ui, |ui| {
-                    let (b, ch) = plain_row(ui, "Volume", &mut c.volume, 0.0..=1.0, 0.01, "");
-                    began |= b;
-                    changed |= ch;
-                    ui.label(RichText::new("Volume video diatur di klip audio (A1)").small().color(TEXT_DIM));
-                });
-            }
-
-            if c.kind == Kind::Video || c.kind == Kind::Image {
-                egui::CollapsingHeader::new("Warna").default_open(false).show(ui, |ui| {
-                    let (b, ch) = plain_row(ui, "Brightness", &mut c.bright, -1.0..=1.0, 0.01, "");
-                    began |= b;
-                    changed |= ch;
-                    let (b, ch) = plain_row(ui, "Contrast", &mut c.contrast, 0.0..=2.0, 0.01, "");
-                    began |= b;
-                    changed |= ch;
-                    let (b, ch) = plain_row(ui, "Saturasi", &mut c.sat, 0.0..=2.0, 0.01, "");
-                    began |= b;
-                    changed |= ch;
-                    if ui.button("Reset warna").clicked() {
-                        c.bright = 0.0;
-                        c.contrast = 1.0;
-                        c.sat = 1.0;
-                        began = true;
-                        changed = true;
-                    }
-                    if c.kind == Kind::Image {
-                        ui.label(RichText::new("Koreksi warna gambar belum aktif").small().color(TEXT_DIM));
-                    }
-                });
-            }
-        });
-
-        if began {
-            self.tl.p.push_undo();
-        }
-        if changed {
-            self.tl.p.tracks[sel.0].clips[sel.1] = c;
-        }
-        if open_text {
-            self.tl.p.push_undo();
-            self.editing_text = true;
+        if !open {
+            self.export_open = false;
         }
     }
 
@@ -591,144 +453,6 @@ impl ClipForge {
             self.editing_text = false;
         }
     }
-
-    fn monitor(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default()
-            .frame(Frame::none().fill(BG).inner_margin(Margin::same(6.0)))
-            .show(ctx, |ui| {
-                let avail = ui.available_size();
-                let w = (avail.y * 16.0 / 9.0).min(avail.x);
-                let h = w * 9.0 / 16.0;
-                let (area, _) = ui.allocate_exact_size(avail, Sense::hover());
-                let rect = Rect::from_center_size(area.center(), Vec2::new(w, h));
-                let resp = ui.interact(rect, ui.id().with("monitor"), Sense::click_and_drag());
-                let painter = ui.painter_at(area);
-                painter.rect_filled(rect, 4.0, Color32::BLACK);
-                let vp = painter.with_clip_rect(rect);
-
-                let t = self.tl.p.playhead;
-                let layers = self.tl.p.visual_layers(t);
-
-                // kumpulkan data layer (milik sendiri) agar tidak menahan pinjaman ke self
-                let mut items: Vec<Item> = vec![];
-                for &(ti, ci) in &layers {
-                    let c = &self.tl.p.tracks[ti].clips[ci];
-                    let lt = c.local(t);
-                    let tex = match c.kind {
-                        Kind::Video => {
-                            if self.engine.failed(c.id) {
-                                self.fb_tex.get(&c.path).map(|h| (h.id(), h.size()))
-                            } else {
-                                self.layer_tex.get(&c.id).map(|(h, _)| (h.id(), h.size()))
-                            }
-                        }
-                        Kind::Image => self.fb_tex.get(&c.path).map(|h| (h.id(), h.size())),
-                        _ => None,
-                    };
-                    items.push(Item {
-                        id: c.id,
-                        kind: c.kind,
-                        tex,
-                        text: c.text.clone(),
-                        color: c.color,
-                        font: c.font,
-                        center: Vec2::new(c.pos_x.value(lt, c.ease) * rect.width(), c.pos_y.value(lt, c.ease) * rect.height()),
-                        scale: c.scale.value(lt, c.ease).max(0.01),
-                        rot: c.rot.value(lt, c.ease),
-                        opacity: c.opacity_at(t),
-                    });
-                }
-
-                let sel_id = self.tl.p.selected.and_then(|s| self.tl.p.clip(s)).map(|c| c.id);
-                let mut sel_outline: Option<[Pos2; 4]> = None;
-
-                for it in &items {
-                    if it.opacity <= 0.001 {
-                        continue;
-                    }
-                    let center = rect.center() + it.center;
-                    let a = (it.opacity * 255.0) as u8;
-                    let corners = match it.kind {
-                        Kind::Text => {
-                            let font = FontId::proportional((it.font * rect.height() * it.scale).max(6.0));
-                            let col = Color32::from_rgba_unmultiplied(it.color[0], it.color[1], it.color[2], a);
-                            let galley = vp.layout(it.text.clone(), font, col, rect.width() * 0.95);
-                            let half = galley.size() / 2.0;
-                            let ang = it.rot.to_radians();
-                            let (s, co) = ang.sin_cos();
-                            let off = Vec2::new(half.x * co - half.y * s, half.x * s + half.y * co);
-                            let size = galley.size();
-                            let mut ts = egui::epaint::TextShape::new(center - off, galley, col);
-                            ts.angle = ang;
-                            vp.add(Shape::Text(ts));
-                            Some(quad_corners(center, size, it.rot))
-                        }
-                        _ => it.tex.map(|(id, [tw, th])| {
-                            let fit = (rect.width() / tw as f32).min(rect.height() / th as f32);
-                            let size = Vec2::new(tw as f32 * fit * it.scale, th as f32 * fit * it.scale);
-                            let corners = quad_corners(center, size, it.rot);
-                            draw_quad(&vp, id, corners, Color32::from_white_alpha(a));
-                            corners
-                        }),
-                    };
-                    if Some(it.id) == sel_id {
-                        sel_outline = corners;
-                    }
-                }
-
-                if items.is_empty() {
-                    let msg = if self.tl.p.duration() > 0.0 { "" } else { "Import media, lalu tap + untuk menaruhnya di timeline" };
-                    vp.text(rect.center(), Align2::CENTER_CENTER, msg, FontId::proportional(12.0), Color32::from_gray(100));
-                } else if items.iter().all(|i| i.tex.is_none() && i.kind != Kind::Text) {
-                    vp.text(rect.center(), Align2::CENTER_CENTER, "Memuat frame...", FontId::proportional(12.0), Color32::from_gray(110));
-                }
-
-                if let Some(c) = sel_outline {
-                    for i in 0..4 {
-                        vp.line_segment([c[i], c[(i + 1) % 4]], Stroke::new(1.5, ACCENT));
-                    }
-                }
-
-                vp.text(
-                    rect.left_bottom() + Vec2::new(8.0, -6.0),
-                    Align2::LEFT_BOTTOM,
-                    format!("{} / {}", Project::timecode(t), Project::timecode(self.tl.p.duration())),
-                    FontId::monospace(11.0),
-                    Color32::from_white_alpha(170),
-                );
-                painter.rect_stroke(rect, 4.0, Stroke::new(1.0, Color32::from_gray(55)));
-
-                // gerakkan / skala layer terpilih langsung di monitor (otomatis jadi keyframe bila sudah dianimasi)
-                if let Some(sel) = self.tl.p.selected {
-                    let active = layers.contains(&sel);
-                    let movable = self.tl.p.clip(sel).map_or(false, |c| c.kind != Kind::Audio);
-                    if active && movable {
-                        if resp.drag_started() {
-                            self.tl.p.push_undo();
-                        }
-                        let pinch = ui.input(|i| i.zoom_delta());
-                        let over = ui.input(|i| i.pointer.hover_pos()).map_or(false, |p| rect.contains(p));
-                        let d = if resp.dragged() { resp.drag_delta() } else { Vec2::ZERO };
-                        let zoomed = (pinch - 1.0).abs() > 1e-4 && over;
-                        if d != Vec2::ZERO || zoomed {
-                            let c = &mut self.tl.p.tracks[sel.0].clips[sel.1];
-                            let lt = c.local(t).clamp(0.0, c.len);
-                            let ease = c.ease;
-                            if d != Vec2::ZERO {
-                                let nx = c.pos_x.value(lt, ease) + d.x / rect.width();
-                                let ny = c.pos_y.value(lt, ease) + d.y / rect.height();
-                                c.pos_x.set_at(lt, nx);
-                                c.pos_y.set_at(lt, ny);
-                            }
-                            if zoomed {
-                                let ns = (c.scale.value(lt, ease) * pinch).clamp(0.05, 8.0);
-                                c.scale.set_at(lt, ns);
-                            }
-                        }
-                    }
-                }
-            });
-    }
 }
 
 impl eframe::App for ClipForge {
@@ -759,32 +483,72 @@ impl eframe::App for ClipForge {
         }
 
         if !ctx.wants_keyboard_input() && !self.editing_text {
-            if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+            use egui::Key;
+            let k = |key: Key| ctx.input(|i| i.key_pressed(key));
+            if k(Key::Space) {
                 self.toggle_play();
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::C)) {
+            if k(Key::C) {
                 self.tl.p.split_at_playhead();
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
+            if k(Key::M) {
+                self.tl.p.toggle_marker();
+            }
+            if k(Key::I) {
+                self.tl.p.set_in();
+            }
+            if k(Key::O) {
+                self.tl.p.set_out();
+            }
+            if k(Key::V) {
+                self.tl.tool = timeline::Tool::Select;
+            }
+            if k(Key::B) {
+                self.tl.tool = timeline::Tool::Blade;
+            }
+            if k(Key::R) {
+                self.tl.tool = timeline::Tool::Ripple;
+            }
+            if k(Key::Delete) || k(Key::Backspace) {
                 self.tl.p.delete_selected();
             }
         }
 
+        let (sw, sh) = {
+            let r = ctx.screen_rect();
+            (r.width(), r.height())
+        };
+
+        self.rail(ctx);
         self.top_bar(ctx);
 
-        let tl_h = (ctx.screen_rect().height() * 0.42).max(170.0);
-        let mut playing = self.playing;
+        let tl_h = (sh * 0.42).max(170.0);
         egui::TopBottomPanel::bottom("timeline")
             .exact_height(tl_h)
             .resizable(false)
-            .frame(Frame::none().fill(BG).inner_margin(Margin::same(5.0)))
-            .show(ctx, |ui| self.tl.ui(ui, &mut playing));
-        self.playing = playing;
+            .frame(Frame::none().fill(BG).inner_margin(Margin::same(4.0)))
+            .show(ctx, |ui| self.tl.ui(ui));
 
-        self.drawer_panel(ctx);
+        if self.pool_open {
+            egui::SidePanel::left("pool")
+                .exact_width((sw * 0.24).clamp(190.0, 260.0))
+                .resizable(false)
+                .frame(Frame::none().fill(PANEL))
+                .show(ctx, |ui| self.pool(ui));
+        }
+        if self.ins_open {
+            egui::SidePanel::right("inspector")
+                .exact_width((sw * 0.28).clamp(215.0, 300.0))
+                .resizable(false)
+                .frame(Frame::none().fill(PANEL).inner_margin(Margin::symmetric(6.0, 0.0)))
+                .show(ctx, |ui| self.inspector(ui));
+        }
+
         self.pump_av(ctx);
-        self.monitor(ctx);
+        egui::CentralPanel::default().frame(Frame::none().fill(PANEL)).show(ctx, |ui| self.preview(ui));
+
         self.text_window(ctx);
+        self.export_window(ctx);
 
         if let Some(msg) = self.browser.ui(ctx, &mut self.media) {
             self.say(ctx, msg);
@@ -801,9 +565,7 @@ fn run(options: eframe::NativeOptions) -> eframe::Result {
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
 
-    android_logger::init_once(
-        android_logger::Config::default().with_max_level(log::LevelFilter::Info),
-    );
+    android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info));
     platform::init(app.clone());
     let mut options = eframe::NativeOptions::default();
     options.event_loop_builder = Some(Box::new(move |builder| {
@@ -819,4 +581,115 @@ pub fn run_desktop() -> eframe::Result {
         ..Default::default()
     };
     run(options)
+}
+
+/// Mode demo desktop: mengisi proyek contoh (dipakai untuk tangkapan layar UI sungguhan).
+#[cfg(not(target_os = "android"))]
+impl ClipForge {
+    fn seed_demo(&mut self, ctx: &egui::Context) {
+        use model::Trans;
+        // gambar pemandangan sintetis sebagai "frame" clip
+        let (w, h) = (640usize, 360usize);
+        let mut px = vec![255u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let fy = y as f32 / h as f32;
+                let (r, g, b) = if fy < 0.62 {
+                    let k = fy / 0.62;
+                    (40.0 + 200.0 * k, 70.0 + 90.0 * k, 130.0 - 20.0 * k)
+                } else {
+                    (30.0, 28.0, 24.0 + 20.0 * (fy - 0.62))
+                };
+                let dx = x as f32 - w as f32 * 0.5;
+                let dy = y as f32 - h as f32 * 0.55;
+                let d = (dx * dx + dy * dy).sqrt();
+                let sun = (1.0 - d / 60.0).clamp(0.0, 1.0);
+                let o = (y * w + x) * 4;
+                px[o] = (r + 255.0 * sun).min(255.0) as u8;
+                px[o + 1] = (g + 220.0 * sun).min(255.0) as u8;
+                px[o + 2] = (b + 150.0 * sun).min(255.0) as u8;
+            }
+        }
+        let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &px);
+        self.fb_tex.insert("demo/sunset.jpg".into(), ctx.load_texture("demo", img, TextureOptions::LINEAR));
+        self.fb_req.insert("demo/sunset.jpg".into(), 0);
+
+        let items = [
+            ("Day1_Sunset.mp4", Kind::Video, 24.0),
+            ("Intro_Music.mp3", Kind::Audio, 40.0),
+            ("Portrait.jpg", Kind::Image, 5.0),
+            ("Clip_02.mp4", Kind::Video, 12.0),
+            ("Wind_SFX.wav", Kind::Audio, 8.0),
+        ];
+        for (n, k, d) in items {
+            self.media.push(MediaItem { name: n.into(), path: format!("demo/{n}"), kind: k, duration: d });
+        }
+        let p = &mut self.tl.p;
+        p.add_media(&MediaItem { name: "Intro_Music.mp3".into(), path: "demo/music.mp3".into(), kind: Kind::Audio, duration: 30.0 });
+        p.add_media(&MediaItem { name: "Beach Sunset".into(), path: "demo/sunset.jpg".into(), kind: Kind::Image, duration: 8.0 });
+        p.add_media(&MediaItem { name: "Clip_02.mp4".into(), path: "demo/c2.mp4".into(), kind: Kind::Video, duration: 9.0 });
+        p.playhead = 5.0;
+        p.add_text();
+        if let Some(sel) = p.selected {
+            let c = &mut p.tracks[sel.0].clips[sel.1];
+            c.text = "Pantai Senja".into();
+            c.font = 0.12;
+            c.pos_y.base = 0.3;
+            c.style.shadow = true;
+            c.style.bold = true;
+            c.trans_in = Trans::Dissolve;
+            c.start = 3.0;
+            c.len = 8.0;
+        }
+        p.markers = vec![6.0, 14.0];
+        p.mark_in = Some(8.0);
+        p.mark_out = Some(12.0);
+        p.playhead = 6.5;
+        // pilih clip gambar agar Inspector terisi
+        let v = p.base_video();
+        p.selected = Some((v, 0));
+        {
+            let c = &mut p.tracks[v].clips[0];
+            c.grade.gain.x = 0.5;
+            c.grade.gain.y = 0.4;
+            c.grade.lift.x = -0.4;
+            c.grade.lift.y = -0.3;
+            c.grade.exposure = 0.2;
+            c.grade.temp = 0.3;
+        }
+        self.ins = match std::env::var("CF_TAB").as_deref() {
+            Ok("video") => InsTab::Video,
+            Ok("audio") => InsTab::Audio,
+            Ok("fx") => InsTab::Effects,
+            _ => InsTab::Color,
+        };
+        self.scopes = std::env::var("CF_SCOPES").is_ok();
+        if self.scopes {
+            // scopes butuh frame video; untuk demo isi dari gambar sintetis
+            self.scope = Some(ScopeData {
+                serial: 1,
+                hist: scopes::histogram(&px),
+                grid: scopes::waveform(&px, w, h, inspector::SCOPE_COLS, inspector::SCOPE_ROWS).0,
+                max: scopes::waveform(&px, w, h, inspector::SCOPE_COLS, inspector::SCOPE_ROWS).1,
+            });
+        }
+        self.safe = true;
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn run_demo(w: f32, h: f32) -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([w, h]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Clip Forge",
+        options,
+        Box::new(|cc| {
+            let mut app = ClipForge::new(cc);
+            app.seed_demo(&cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
+    )
 }

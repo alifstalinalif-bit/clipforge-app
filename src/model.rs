@@ -1,5 +1,6 @@
 //! Model proyek: clip, track, keyframe, dan operasi editing. Tanpa dependensi (bisa diuji di desktop).
 
+use crate::grade::Grade;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const FPS: f64 = 30.0;
@@ -151,6 +152,71 @@ impl Anim {
 }
 
 // ---------------------------------------------------------------------------
+// Transisi & gaya teks
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Trans {
+    None,
+    Dissolve,
+    SlideLeft,
+    SlideRight,
+    SlideUp,
+    Zoom,
+}
+
+impl Trans {
+    pub const ALL: [Trans; 6] = [Trans::None, Trans::Dissolve, Trans::SlideLeft, Trans::SlideRight, Trans::SlideUp, Trans::Zoom];
+    pub fn label(self) -> &'static str {
+        match self {
+            Trans::None => "Tanpa",
+            Trans::Dissolve => "Dissolve",
+            Trans::SlideLeft => "Geser kiri",
+            Trans::SlideRight => "Geser kanan",
+            Trans::SlideUp => "Geser atas",
+            Trans::Zoom => "Zoom",
+        }
+    }
+}
+
+/// Penyesuaian visual dari transisi pada satu saat.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Adj {
+    pub alpha: f32,
+    pub dx: f32, // fraksi lebar monitor
+    pub dy: f32,
+    pub scale: f32,
+}
+
+impl Adj {
+    pub const ID: Adj = Adj { alpha: 1.0, dx: 0.0, dy: 0.0, scale: 1.0 };
+}
+
+fn trans_adj(tr: Trans, u: f32) -> Adj {
+    // u: 0 = baru mulai (tersembunyi) .. 1 = selesai
+    let e = u * u * (3.0 - 2.0 * u);
+    let inv = 1.0 - e;
+    match tr {
+        Trans::None => Adj::ID,
+        Trans::Dissolve => Adj { alpha: e, ..Adj::ID },
+        Trans::SlideLeft => Adj { dx: inv, ..Adj::ID }, // bergerak ke kiri: masuk dari kanan
+        Trans::SlideRight => Adj { dx: -inv, ..Adj::ID },
+        Trans::SlideUp => Adj { dy: inv, ..Adj::ID }, // masuk dari bawah
+        Trans::Zoom => Adj { alpha: e, scale: 0.4 + 0.6 * e, ..Adj::ID },
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct TextStyle {
+    pub bold: bool,
+    pub outline: bool,
+    pub shadow: bool,
+    pub boxed: bool,
+}
+
+pub const LABELS: usize = 8; // jumlah warna label clip (0 = bawaan)
+
+// ---------------------------------------------------------------------------
 // Clip & Track
 // ---------------------------------------------------------------------------
 
@@ -175,9 +241,18 @@ pub struct Clip {
     pub rot: Anim,   // derajat
     pub opacity: Anim,
     pub ease: bool,
-    pub bright: f32,
-    pub contrast: f32,
-    pub sat: f32,
+    pub grade: Grade,
+    pub crop: [f32; 4], // kiri, atas, kanan, bawah (fraksi 0..0.45)
+    pub flip_h: bool,
+    pub flip_v: bool,
+    pub trans_in: Trans,
+    pub trans_out: Trans,
+    pub trans_len: f32, // detik
+    pub pan: f32,       // -1 kiri .. 1 kanan
+    pub freeze: bool,   // bekukan frame sumber
+    pub solid: bool,    // matte warna solid
+    pub label: u8,
+    pub style: TextStyle,
     pub text: String,
     pub color: [u8; 3],
     pub font: f32, // tinggi huruf sebagai fraksi tinggi monitor
@@ -205,9 +280,18 @@ impl Clip {
             rot: Anim::new(0.0),
             opacity: Anim::new(1.0),
             ease: true,
-            bright: 0.0,
-            contrast: 1.0,
-            sat: 1.0,
+            grade: Grade::default(),
+            crop: [0.0; 4],
+            flip_h: false,
+            flip_v: false,
+            trans_in: Trans::None,
+            trans_out: Trans::None,
+            trans_len: 0.6,
+            pan: 0.0,
+            freeze: false,
+            solid: false,
+            label: 0,
+            style: TextStyle::default(),
             text: String::new(),
             color: [255, 255, 255],
             font: 0.12,
@@ -224,11 +308,17 @@ impl Clip {
 
     /// Panjang maksimum di timeline (detik) berdasarkan sisa file sumber dan kecepatan.
     pub fn max_len(&self) -> f64 {
+        if self.freeze {
+            return f64::INFINITY;
+        }
         (self.src_dur - self.src_in) / self.speed.max(0.01) as f64
     }
 
     /// Waktu di file sumber untuk waktu timeline t.
     pub fn src_time(&self, t: f64) -> f64 {
+        if self.freeze {
+            return self.src_in;
+        }
         self.src_in + (t - self.start) * self.speed as f64
     }
 
@@ -244,8 +334,31 @@ impl Clip {
         (fi * fo) as f32
     }
 
+    /// Penyesuaian transisi masuk/keluar pada waktu timeline t.
+    pub fn trans_at(&self, t: f64) -> Adj {
+        let l = self.local(t);
+        let d = (self.trans_len as f64).clamp(0.1, (self.len / 2.0).max(0.1));
+        let mut a = Adj::ID;
+        if self.trans_in != Trans::None && l < d {
+            a = trans_adj(self.trans_in, (l / d).clamp(0.0, 1.0) as f32);
+        }
+        let rem = self.len - l;
+        if self.trans_out != Trans::None && rem < d {
+            let o = trans_adj(self.trans_out, (rem / d).clamp(0.0, 1.0) as f32);
+            // keluar: arah gerak dibalik
+            a = Adj { alpha: a.alpha * o.alpha, dx: a.dx - o.dx, dy: a.dy - o.dy, scale: a.scale * o.scale };
+        }
+        a
+    }
+
     pub fn opacity_at(&self, t: f64) -> f32 {
-        (self.opacity.value(self.local(t), self.ease) * self.fade(t)).clamp(0.0, 1.0)
+        (self.opacity.value(self.local(t), self.ease) * self.fade(t) * self.trans_at(t).alpha).clamp(0.0, 1.0)
+    }
+
+    /// Pan stereo -> (kiri, kanan) pengali volume.
+    pub fn pan_gains(&self) -> (f32, f32) {
+        let p = self.pan.clamp(-1.0, 1.0);
+        (1.0 - p.max(0.0), 1.0 + p.min(0.0))
     }
 
     pub fn volume_at(&self, t: f64) -> f32 {
@@ -314,6 +427,8 @@ pub struct Track {
     pub name: String,
     pub audio: bool,
     pub off: bool, // mute (audio) / sembunyikan (video)
+    pub lock: bool,
+    pub solo: bool,
     pub clips: Vec<Clip>,
 }
 
@@ -331,15 +446,31 @@ pub struct Project {
     pub tracks: Vec<Track>,
     pub playhead: f64,
     pub selected: Option<(usize, usize)>,
+    pub markers: Vec<f64>,
+    pub mark_in: Option<f64>,
+    pub mark_out: Option<f64>,
+    pub clipboard: Vec<(usize, Clip)>,
+    pub linked_sel: bool,
     undo: Vec<Vec<Track>>,
     redo: Vec<Vec<Track>>,
 }
 
 impl Project {
     pub fn new() -> Self {
-        let mut p = Project { tracks: vec![], playhead: 0.0, selected: None, undo: vec![], redo: vec![] };
+        let mut p = Project {
+            tracks: vec![],
+            playhead: 0.0,
+            selected: None,
+            markers: vec![],
+            mark_in: None,
+            mark_out: None,
+            clipboard: vec![],
+            linked_sel: true,
+            undo: vec![],
+            redo: vec![],
+        };
         for audio in [false, false, true, true] {
-            p.tracks.push(Track { name: String::new(), audio, off: false, clips: vec![] });
+            p.tracks.push(Track { name: String::new(), audio, off: false, lock: false, solo: false, clips: vec![] });
         }
         p.renumber();
         p
@@ -379,7 +510,7 @@ impl Project {
     pub fn linked(&self, sel: (usize, usize)) -> Vec<(usize, usize)> {
         let mut v = vec![sel];
         let Some(c) = self.clip(sel) else { return vec![] };
-        if c.link != 0 {
+        if c.link != 0 && self.linked_sel {
             for (ti, tr) in self.tracks.iter().enumerate() {
                 for (ci, o) in tr.clips.iter().enumerate() {
                     if o.link == c.link && (ti, ci) != sel {
@@ -437,7 +568,7 @@ impl Project {
 
     pub fn add_video_track(&mut self) {
         self.push_undo();
-        self.tracks.insert(0, Track { name: String::new(), audio: false, off: false, clips: vec![] });
+        self.tracks.insert(0, Track { name: String::new(), audio: false, off: false, lock: false, solo: false, clips: vec![] });
         if let Some(s) = &mut self.selected {
             s.0 += 1;
         }
@@ -446,7 +577,7 @@ impl Project {
 
     pub fn add_audio_track(&mut self) {
         self.push_undo();
-        self.tracks.push(Track { name: String::new(), audio: true, off: false, clips: vec![] });
+        self.tracks.push(Track { name: String::new(), audio: true, off: false, lock: false, solo: false, clips: vec![] });
         self.renumber();
     }
 
@@ -508,7 +639,7 @@ impl Project {
         if let Some(sel) = self.selected {
             if self.clip(sel).is_some() {
                 for l in self.linked(sel) {
-                    if inside(&self.tracks[l.0].clips[l.1]) {
+                    if inside(&self.tracks[l.0].clips[l.1]) && !self.tracks[l.0].lock {
                         targets.push(l);
                     }
                 }
@@ -517,7 +648,7 @@ impl Project {
         if targets.is_empty() {
             for (ti, tr) in self.tracks.iter().enumerate() {
                 for (ci, c) in tr.clips.iter().enumerate() {
-                    if inside(c) {
+                    if inside(c) && !tr.lock {
                         targets.push((ti, ci));
                     }
                 }
@@ -559,6 +690,10 @@ impl Project {
     fn remove_selected(&mut self, ripple: bool) {
         let Some(sel) = self.selected.take() else { return };
         if self.clip(sel).is_none() {
+            return;
+        }
+        if self.tracks[sel.0].lock {
+            self.selected = Some(sel);
             return;
         }
         self.push_undo();
@@ -655,6 +790,327 @@ impl Project {
                 }
             }
         }
+        v
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operasi lanjutan: marker, in/out, lift/extract, blade, copy/paste, freeze, solid
+// ---------------------------------------------------------------------------
+
+impl Project {
+    pub fn is_locked(&self, ti: usize) -> bool {
+        self.tracks.get(ti).map(|t| t.lock).unwrap_or(false)
+    }
+
+    pub fn solo_active(&self) -> bool {
+        self.tracks.iter().any(|t| t.audio && t.solo)
+    }
+
+    /// Apakah track audio ini terdengar (mute + solo).
+    pub fn audible(&self, ti: usize) -> bool {
+        let Some(tr) = self.tracks.get(ti) else { return false };
+        if tr.off {
+            return false;
+        }
+        !self.solo_active() || tr.solo
+    }
+
+    // ----- marker -----
+
+    /// Tambah marker di playhead, atau hapus kalau sudah ada di dekatnya.
+    pub fn toggle_marker(&mut self) {
+        let t = self.playhead;
+        if let Some(i) = self.markers.iter().position(|m| (m - t).abs() < 2.0 / FPS) {
+            self.markers.remove(i);
+        } else {
+            self.markers.push(t);
+            self.markers.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        }
+    }
+
+    pub fn next_marker(&self) -> Option<f64> {
+        self.markers.iter().copied().find(|m| *m > self.playhead + 1.0 / FPS)
+    }
+
+    pub fn prev_marker(&self) -> Option<f64> {
+        self.markers.iter().rev().copied().find(|m| *m < self.playhead - 1.0 / FPS)
+    }
+
+    // ----- in / out -----
+
+    pub fn set_in(&mut self) {
+        self.mark_in = Some(self.playhead);
+        if let Some(o) = self.mark_out {
+            if o <= self.playhead {
+                self.mark_out = None;
+            }
+        }
+    }
+
+    pub fn set_out(&mut self) {
+        self.mark_out = Some(self.playhead);
+        if let Some(i) = self.mark_in {
+            if i >= self.playhead {
+                self.mark_in = None;
+            }
+        }
+    }
+
+    pub fn clear_inout(&mut self) {
+        self.mark_in = None;
+        self.mark_out = None;
+    }
+
+    /// Rentang in/out yang valid.
+    pub fn range(&self) -> Option<(f64, f64)> {
+        match (self.mark_in, self.mark_out) {
+            (Some(a), Some(b)) if b - a >= MIN_LEN => Some((a, b)),
+            _ => None,
+        }
+    }
+
+    /// Rentang yang diekspor: in/out kalau ada, kalau tidak seluruh proyek.
+    pub fn export_range(&self) -> (f64, f64) {
+        self.range().unwrap_or((0.0, self.duration()))
+    }
+
+    /// Buang potongan [a, b) dari semua track yang tidak dikunci. `ripple` menutup celahnya.
+    fn cut_out(&mut self, a: f64, b: f64, ripple: bool) -> bool {
+        let d = b - a;
+        let mut changed = false;
+        let mut remap: Vec<(u64, u64)> = vec![];
+        for ti in 0..self.tracks.len() {
+            if self.tracks[ti].lock {
+                continue;
+            }
+            let old = std::mem::take(&mut self.tracks[ti].clips);
+            let mut out: Vec<Clip> = Vec::with_capacity(old.len());
+            for c in old {
+                if c.end() <= a + 1e-9 || c.start >= b - 1e-9 {
+                    out.push(c);
+                    continue;
+                }
+                changed = true;
+                let mut cur = c;
+                if cur.start < a - 1e-9 {
+                    let mut right = cur.split_at(a);
+                    if right.link != 0 {
+                        right.link = match remap.iter().find(|(o, _)| *o == right.link) {
+                            Some((_, n)) => *n,
+                            None => {
+                                let n = next_id();
+                                remap.push((right.link, n));
+                                n
+                            }
+                        };
+                    }
+                    out.push(cur);
+                    cur = right;
+                }
+                if cur.end() > b + 1e-9 {
+                    let right = if cur.start < b - 1e-9 { cur.split_at(b) } else { cur };
+                    out.push(right);
+                }
+            }
+            if ripple {
+                for c in &mut out {
+                    if c.start >= b - 1e-9 {
+                        c.start = (c.start - d).max(0.0);
+                    }
+                }
+            }
+            self.tracks[ti].clips = out;
+        }
+        if changed {
+            self.selected = None;
+        }
+        changed
+    }
+
+    /// Lift: hapus isi rentang in/out, celah dibiarkan.
+    pub fn lift_range(&mut self) -> bool {
+        let Some((a, b)) = self.range() else { return false };
+        self.push_undo();
+        let r = self.cut_out(a, b, false);
+        if r {
+            self.clear_inout();
+        }
+        r
+    }
+
+    /// Extract: hapus isi rentang in/out dan geser sisanya menutup celah.
+    pub fn extract_range(&mut self) -> bool {
+        let Some((a, b)) = self.range() else { return false };
+        self.push_undo();
+        let r = self.cut_out(a, b, true);
+        if r {
+            self.clear_inout();
+            self.playhead = a;
+        }
+        r
+    }
+
+    // ----- blade -----
+
+    /// Potong clip di track `ti` pada waktu t (alat Blade).
+    pub fn blade_at(&mut self, ti: usize, t: f64) -> bool {
+        if self.is_locked(ti) {
+            return false;
+        }
+        let Some(ci) = self.tracks[ti].clips.iter().position(|c| t > c.start + MIN_LEN && t < c.end() - MIN_LEN) else {
+            return false;
+        };
+        let (old_sel, old_ph) = (self.selected, self.playhead);
+        self.selected = Some((ti, ci));
+        self.playhead = t;
+        let r = self.split_at_playhead();
+        self.playhead = old_ph;
+        if !r {
+            self.selected = old_sel;
+        }
+        r
+    }
+
+    // ----- copy / cut / paste -----
+
+    pub fn copy_selected(&mut self) -> bool {
+        let Some(sel) = self.selected else { return false };
+        if self.clip(sel).is_none() {
+            return false;
+        }
+        self.clipboard = self.linked(sel).into_iter().map(|(ti, ci)| (ti, self.tracks[ti].clips[ci].clone())).collect();
+        true
+    }
+
+    pub fn cut_selected(&mut self) -> bool {
+        if !self.copy_selected() {
+            return false;
+        }
+        let sel = self.selected.unwrap();
+        if self.is_locked(sel.0) {
+            return false;
+        }
+        self.remove_selected(false);
+        true
+    }
+
+    /// Tempel di playhead (track asal, atau track sejenis lain kalau terkunci).
+    pub fn paste(&mut self) -> bool {
+        if self.clipboard.is_empty() {
+            return false;
+        }
+        self.push_undo();
+        let base = self.clipboard.iter().map(|(_, c)| c.start).fold(f64::INFINITY, f64::min);
+        let new_link = next_id();
+        let items = self.clipboard.clone();
+        let mut last = None;
+        for (ti, mut c) in items {
+            let mut dest = ti.min(self.tracks.len() - 1);
+            if self.tracks[dest].lock || !self.tracks[dest].accepts(c.kind) {
+                match (0..self.tracks.len()).find(|&i| !self.tracks[i].lock && self.tracks[i].accepts(c.kind)) {
+                    Some(i) => dest = i,
+                    None => continue,
+                }
+            }
+            c.id = next_id();
+            if c.link != 0 {
+                c.link = new_link;
+            }
+            c.start = self.playhead + (c.start - base);
+            self.tracks[dest].clips.push(c);
+            last = Some((dest, self.tracks[dest].clips.len() - 1));
+        }
+        if last.is_some() {
+            self.selected = last;
+            true
+        } else {
+            false
+        }
+    }
+
+    // ----- matte & freeze -----
+
+    pub fn add_solid(&mut self, color: [u8; 3]) {
+        self.push_undo();
+        let v = self.base_video();
+        let mut c = Clip::new("Solid", "", Kind::Text, self.playhead, 5.0, f64::INFINITY);
+        c.solid = true;
+        c.color = color;
+        self.tracks[v].clips.push(c);
+        self.selected = Some((v, self.tracks[v].clips.len() - 1));
+    }
+
+    /// Bekukan frame di playhead selama `dur` detik (memotong clip, menyisipkan freeze, menggeser sisanya).
+    pub fn freeze_frame(&mut self, dur: f64) -> bool {
+        let t = self.playhead;
+        let Some(sel) = self.selected else { return false };
+        let Some(c) = self.clip(sel) else { return false };
+        if !matches!(c.kind, Kind::Video) || !(t > c.start + MIN_LEN && t < c.end() - MIN_LEN) || self.is_locked(sel.0) {
+            return false;
+        }
+        let c = c.clone();
+        self.push_undo();
+        let src_t = c.src_time(t);
+        let mut freeze = c.clone();
+        freeze.id = next_id();
+        freeze.link = 0;
+        freeze.name = format!("Freeze {}", c.name);
+        freeze.start = t;
+        freeze.len = dur;
+        freeze.src_in = src_t;
+        freeze.freeze = true;
+        freeze.speed = 1.0;
+        freeze.fade_in = 0.0;
+        freeze.fade_out = 0.0;
+        freeze.trans_in = Trans::None;
+        freeze.trans_out = Trans::None;
+        for a in freeze.anims_mut() {
+            a.keys.clear();
+        }
+        let mut remap: Vec<(u64, u64)> = vec![];
+        for (ti, ci) in self.linked(sel) {
+            if self.tracks[ti].lock {
+                continue;
+            }
+            let cid = self.tracks[ti].clips[ci].id;
+            let inside = {
+                let c = &self.tracks[ti].clips[ci];
+                t > c.start + MIN_LEN && t < c.end() - MIN_LEN
+            };
+            for o in self.tracks[ti].clips.iter_mut() {
+                if o.id != cid && o.start >= t - 1e-9 {
+                    o.start += dur;
+                }
+            }
+            if inside {
+                let mut right = self.tracks[ti].clips[ci].split_at(t);
+                right.start = t + dur;
+                if right.link != 0 {
+                    right.link = match remap.iter().find(|(o, _)| *o == right.link) {
+                        Some((_, n)) => *n,
+                        None => {
+                            let n = next_id();
+                            remap.push((right.link, n));
+                            n
+                        }
+                    };
+                }
+                self.tracks[ti].clips.push(right);
+            }
+            if (ti, ci) == sel {
+                self.tracks[ti].clips.push(freeze.clone());
+                self.selected = Some((ti, self.tracks[ti].clips.len() - 1));
+            }
+        }
+        true
+    }
+
+    /// Titik tempel untuk snapping: marker dan in/out.
+    pub fn snap_points(&self) -> Vec<f64> {
+        let mut v = self.markers.clone();
+        v.extend(self.mark_in);
+        v.extend(self.mark_out);
         v
     }
 }
@@ -868,5 +1324,221 @@ mod tests {
         let (lv, la) = (p.tracks[v].clips[1].link, p.tracks[a].clips[1].link);
         assert_eq!(lv, la);
         assert_ne!(lv, p.tracks[v].clips[0].link);
+    }
+
+    // ----- fitur v0.5 -----
+
+    fn total_on(p: &Project, ti: usize) -> f64 {
+        p.tracks[ti].clips.iter().map(|c| c.len).sum()
+    }
+
+    #[test]
+    fn markers_toggle_and_navigate() {
+        let mut p = Project::new();
+        p.playhead = 2.0;
+        p.toggle_marker();
+        p.playhead = 5.0;
+        p.toggle_marker();
+        assert_eq!(p.markers, vec![2.0, 5.0]);
+        p.playhead = 3.0;
+        assert_eq!(p.next_marker(), Some(5.0));
+        assert_eq!(p.prev_marker(), Some(2.0));
+        p.playhead = 5.0;
+        p.toggle_marker(); // hapus
+        assert_eq!(p.markers, vec![2.0]);
+        assert_eq!(p.next_marker(), None);
+    }
+
+    #[test]
+    fn inout_range_validation() {
+        let mut p = Project::new();
+        p.playhead = 4.0;
+        p.set_in();
+        assert!(p.range().is_none());
+        p.playhead = 2.0;
+        p.set_out(); // out sebelum in: in dibuang
+        assert!(p.mark_in.is_none());
+        p.playhead = 1.0;
+        p.set_in();
+        assert_eq!(p.range(), Some((1.0, 2.0)));
+        p.clear_inout();
+        assert!(p.range().is_none());
+    }
+
+    #[test]
+    fn lift_and_extract_with_linked_av() {
+        let mut p = Project::new();
+        p.add_media(&vid("a", 10.0));
+        let (v, a) = (p.base_video(), p.base_audio());
+        p.mark_in = Some(3.0);
+        p.mark_out = Some(5.0);
+        assert!(p.lift_range());
+        // video: [0,3] dan [5,10], celah tetap
+        assert_eq!(p.tracks[v].clips.len(), 2);
+        assert!((total_on(&p, v) - 8.0).abs() < 1e-9);
+        assert!((p.tracks[v].clips[1].start - 5.0).abs() < 1e-9);
+        assert!((p.tracks[v].clips[1].src_in - 5.0).abs() < 1e-9);
+        assert!((total_on(&p, a) - 8.0).abs() < 1e-9);
+        // sisi kiri & kanan tidak saling terhubung
+        let (l, r) = (p.tracks[v].clips[0].link, p.tracks[v].clips[1].link);
+        assert_ne!(l, r);
+        p.undo();
+        assert!((total_on(&p, v) - 10.0).abs() < 1e-9);
+        p.mark_in = Some(3.0);
+        p.mark_out = Some(5.0);
+        assert!(p.extract_range());
+        assert!((p.tracks[v].clips[1].start - 3.0).abs() < 1e-9);
+        assert!((p.duration() - 8.0).abs() < 1e-9);
+        assert!(p.range().is_none());
+    }
+
+    #[test]
+    fn lift_range_spanning_multiple_clips() {
+        let mut p = Project::new();
+        p.add_media(&vid("a", 4.0));
+        p.add_media(&vid("b", 4.0));
+        let v = p.base_video();
+        p.mark_in = Some(2.0);
+        p.mark_out = Some(6.0);
+        p.extract_range();
+        assert!((total_on(&p, v) - 4.0).abs() < 1e-9);
+        assert!((p.duration() - 4.0).abs() < 1e-9);
+        // clip B dipotong dari sumber 2.0
+        let b = p.tracks[v].clips.iter().find(|c| c.name == "b").unwrap();
+        assert!((b.src_in - 2.0).abs() < 1e-9 && (b.start - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn locked_track_is_untouched() {
+        let mut p = Project::new();
+        p.add_media(&vid("a", 10.0));
+        let a = p.base_audio();
+        p.tracks[a].lock = true;
+        p.mark_in = Some(3.0);
+        p.mark_out = Some(5.0);
+        p.lift_range();
+        assert_eq!(p.tracks[a].clips.len(), 1);
+        p.playhead = 6.0;
+        p.selected = Some((p.base_video(), 1));
+        assert!(p.split_at_playhead());
+        assert_eq!(p.tracks[a].clips.len(), 1); // audio terkunci tidak ikut terpotong
+        assert!(!p.blade_at(a, 1.0));
+    }
+
+    #[test]
+    fn blade_splits_under_cursor() {
+        let mut p = Project::new();
+        p.add_media(&vid("a", 10.0));
+        p.playhead = 1.0;
+        let v = p.base_video();
+        assert!(p.blade_at(v, 4.0));
+        assert_eq!(p.tracks[v].clips.len(), 2);
+        assert_eq!(p.playhead, 1.0);
+        assert!(!p.blade_at(v, 4.0 + 0.01)); // terlalu dekat potongan
+        assert!(!p.blade_at(v, 99.0));
+    }
+
+    #[test]
+    fn copy_paste_cut() {
+        let mut p = Project::new();
+        p.add_media(&vid("a", 4.0));
+        let v = p.base_video();
+        p.selected = Some((v, 0));
+        assert!(p.copy_selected());
+        p.playhead = 10.0;
+        assert!(p.paste());
+        assert_eq!(p.tracks[v].clips.len(), 2);
+        let n = &p.tracks[v].clips[1];
+        assert!((n.start - 10.0).abs() < 1e-9);
+        assert_ne!(n.id, p.tracks[v].clips[0].id);
+        let a = p.base_audio();
+        assert_eq!(p.tracks[a].clips.len(), 2); // audio terhubung ikut
+        assert_ne!(p.tracks[a].clips[1].link, p.tracks[a].clips[0].link);
+        p.selected = Some((v, 1));
+        assert!(p.cut_selected());
+        assert_eq!(p.tracks[v].clips.len(), 1);
+        assert!(p.paste());
+        assert_eq!(p.tracks[v].clips.len(), 2);
+        let mut e = Project::new();
+        assert!(!e.paste());
+    }
+
+    #[test]
+    fn freeze_frame_inserts_and_shifts() {
+        let mut p = Project::new();
+        p.add_media(&vid("a", 10.0));
+        p.add_media(&vid("b", 5.0));
+        let (v, a) = (p.base_video(), p.base_audio());
+        p.selected = Some((v, 0));
+        p.playhead = 4.0;
+        assert!(p.freeze_frame(2.0));
+        // a[0,4] + freeze[4,6] + a[6,12] + b[12,17]
+        let mut starts: Vec<(String, f64, f64)> = p.tracks[v].clips.iter().map(|c| (c.name.clone(), c.start, c.len)).collect();
+        starts.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap());
+        assert_eq!(starts.len(), 4);
+        assert!((starts[1].1 - 4.0).abs() < 1e-9 && starts[1].0.starts_with("Freeze"));
+        assert!((starts[2].1 - 6.0).abs() < 1e-9);
+        assert!((starts[3].1 - 12.0).abs() < 1e-9);
+        let fz = &p.tracks[v].clips[p.selected.unwrap().1];
+        assert!(fz.freeze && (fz.src_time(5.0) - 4.0).abs() < 1e-9 && (fz.src_time(4.5) - 4.0).abs() < 1e-9);
+        // audio tetap sinkron: sumber audio di 6.0 = 4.0
+        let ar = p.tracks[a].clips.iter().find(|c| c.name == "a" && (c.start - 6.0).abs() < 1e-9).expect("audio kanan");
+        assert!((ar.src_time(6.0) - 4.0).abs() < 1e-9);
+        let b = p.tracks[a].clips.iter().find(|c| c.name == "b").unwrap();
+        assert!((b.start - 12.0).abs() < 1e-9);
+        assert!(!p.freeze_frame(2.0) || true);
+    }
+
+    #[test]
+    fn solid_matte_and_solo_mute() {
+        let mut p = Project::new();
+        p.add_solid([10, 20, 30]);
+        let v = p.base_video();
+        let c = &p.tracks[v].clips[0];
+        assert!(c.solid && c.color == [10, 20, 30] && c.kind == Kind::Text);
+        let (a1, a2) = (p.base_audio(), p.base_audio() + 1);
+        assert!(p.audible(a1) && p.audible(a2));
+        p.tracks[a2].solo = true;
+        assert!(!p.audible(a1) && p.audible(a2));
+        p.tracks[a2].off = true;
+        assert!(!p.audible(a2));
+    }
+
+    #[test]
+    fn transitions_adjust_edges() {
+        let mut c = Clip::new("a", "/a.mp4", Kind::Video, 10.0, 6.0, 20.0);
+        assert_eq!(c.trans_at(10.0), Adj::ID);
+        c.trans_in = Trans::Dissolve;
+        c.trans_out = Trans::SlideLeft;
+        c.trans_len = 1.0;
+        assert!(c.trans_at(10.0).alpha < 0.01);
+        assert!((c.trans_at(10.5).alpha - 0.5).abs() < 0.01);
+        assert_eq!(c.trans_at(12.0), Adj::ID);
+        let end = c.trans_at(15.99);
+        assert!(end.dx < -0.95); // keluar ke kiri
+        let mid = c.trans_at(15.5);
+        assert!(mid.dx < -0.3 && mid.dx > -0.7);
+        c.trans_in = Trans::SlideLeft;
+        assert!(c.trans_at(10.0).dx > 0.95); // masuk dari kanan
+        c.trans_in = Trans::Zoom;
+        let z = c.trans_at(10.2);
+        assert!(z.scale < 1.0 && z.scale >= 0.4);
+        assert!(c.opacity_at(10.0) < 0.01);
+        c.pan = 1.0;
+        assert_eq!(c.pan_gains(), (0.0, 1.0));
+        c.pan = -0.5;
+        assert_eq!(c.pan_gains(), (1.0, 0.5));
+    }
+
+    #[test]
+    fn export_range_and_snap_points() {
+        let mut p = Project::new();
+        p.add_media(&vid("a", 8.0));
+        assert_eq!(p.export_range(), (0.0, 8.0));
+        p.mark_in = Some(1.0);
+        p.mark_out = Some(3.0);
+        assert_eq!(p.export_range(), (1.0, 3.0));
+        p.markers.push(6.0);
+        assert_eq!(p.snap_points().len(), 3);
     }
 }

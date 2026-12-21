@@ -140,25 +140,8 @@ const PREVIEW_W: usize = 960;
 // Tipe publik
 // ---------------------------------------------------------------------------
 
-/// Koreksi warna (dipanggang ke piksel saat konversi).
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Fx {
-    pub brightness: f32, // -1..1
-    pub contrast: f32,   // 0..2 (1 = normal)
-    pub saturation: f32, // 0..2 (1 = normal)
-}
-
-impl Default for Fx {
-    fn default() -> Self {
-        Fx { brightness: 0.0, contrast: 1.0, saturation: 1.0 }
-    }
-}
-
-impl Fx {
-    pub fn is_neutral(&self) -> bool {
-        self.brightness.abs() < 1e-4 && (self.contrast - 1.0).abs() < 1e-4 && (self.saturation - 1.0).abs() < 1e-4
-    }
-}
+/// Koreksi warna + efek (dipanggang ke piksel setelah konversi YUV).
+pub type Fx = crate::grade::Grade;
 
 static SERIAL: AtomicU64 = AtomicU64::new(1);
 
@@ -283,15 +266,6 @@ pub fn yuv_to_rgba(buf: &[u8], g: &Geom, fx: &Fx) -> Option<(usize, usize, Vec<u
     }
     let (ow, oh) = if g.rot == 90 || g.rot == 270 { (shh, sw) } else { (sw, shh) };
 
-    // LUT kecerahan/kontras
-    let mut lut = [0u8; 256];
-    for (i, o) in lut.iter_mut().enumerate() {
-        let v = (i as f32 / 255.0 - 0.5) * fx.contrast + 0.5 + fx.brightness;
-        *o = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-    }
-    let neutral = fx.is_neutral();
-    let sat = (fx.saturation.clamp(0.0, 3.0) * 256.0) as i32;
-
     let u_off = y_len;
     let v_off = y_len + (stride / 2) * (sh / 2);
     let mut out = vec![255u8; ow * oh * 4];
@@ -321,24 +295,16 @@ pub fn yuv_to_rgba(buf: &[u8], g: &Geom, fx: &Fx) -> Option<(usize, usize, Vec<u
             let c = 298 * (y - 16).max(0);
             let d = u - 128;
             let e = v - 128;
-            let mut r = ((c + 459 * e + 128) >> 8).clamp(0, 255);
-            let mut gg = ((c - 55 * d - 136 * e + 128) >> 8).clamp(0, 255);
-            let mut b = ((c + 541 * d + 128) >> 8).clamp(0, 255);
-            if !neutral {
-                r = lut[r as usize] as i32;
-                gg = lut[gg as usize] as i32;
-                b = lut[b as usize] as i32;
-                let l = (r * 77 + gg * 150 + b * 29) >> 8;
-                r = (l + (((r - l) * sat) >> 8)).clamp(0, 255);
-                gg = (l + (((gg - l) * sat) >> 8)).clamp(0, 255);
-                b = (l + (((b - l) * sat) >> 8)).clamp(0, 255);
-            }
+            let r = ((c + 459 * e + 128) >> 8).clamp(0, 255);
+            let gg = ((c - 55 * d - 136 * e + 128) >> 8).clamp(0, 255);
+            let b = ((c + 541 * d + 128) >> 8).clamp(0, 255);
             let o = (yd * ow + xd) * 4;
             out[o] = r as u8;
             out[o + 1] = gg as u8;
             out[o + 2] = b as u8;
         }
     }
+    crate::grade::apply_rgba(&mut out, ow, oh, fx);
     Some((ow, oh, out))
 }
 
@@ -806,10 +772,10 @@ mod tests {
     fn fx_brightness_contrast_saturation() {
         let b = solid_nv12(16, 16, 126, 128, 128); // abu-abu tengah
         let base = yuv_to_rgba(&b, &geom(16, 16, 0), &Fx::default()).unwrap().2[0] as i32;
-        let bright = yuv_to_rgba(&b, &geom(16, 16, 0), &Fx { brightness: 0.2, ..Fx::default() }).unwrap().2[0] as i32;
+        let bright = yuv_to_rgba(&b, &geom(16, 16, 0), &Fx { bright: 0.2, ..Fx::default() }).unwrap().2[0] as i32;
         assert!(bright > base + 30);
         // saturasi 0 -> r=g=b
-        let gray = yuv_to_rgba(&solid_nv12(16, 16, 63, 102, 240), &geom(16, 16, 0), &Fx { saturation: 0.0, ..Fx::default() }).unwrap().2;
+        let gray = yuv_to_rgba(&solid_nv12(16, 16, 63, 102, 240), &geom(16, 16, 0), &Fx { sat: 0.0, ..Fx::default() }).unwrap().2;
         assert!((gray[0] as i32 - gray[1] as i32).abs() <= 2 && (gray[1] as i32 - gray[2] as i32).abs() <= 2);
     }
 
