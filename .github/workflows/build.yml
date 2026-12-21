@@ -2,10 +2,14 @@ name: Build APK
 
 on:
   push:
+    branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
-  apk:
+  build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,20 +23,24 @@ jobs:
       - name: Install cargo-apk
         run: cargo install cargo-apk --locked
 
-      - name: Create keystore
+      - name: Buat keystore
         run: |
-          keytool -genkeypair -keystore release.keystore \
-            -storepass android -keypass android -alias androiddebugkey \
+          keytool -genkeypair -keystore release.keystore -alias clipforge \
             -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=Clip Forge,O=ClipForge,C=ID"
+            -storepass android -keypass android \
+            -dname "CN=Clip Forge, O=Clip Forge, C=ID"
 
       - name: Build APK
         run: |
           export ANDROID_NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
-          export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
           cargo apk build --release
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: clipforge-apk
-          path: target/release/apk/Clip Forge.apk
+      - name: Publish ke Release (timpa APK lama)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp "target/release/apk/Clip Forge.apk" ClipForge.apk
+          gh release view latest >/dev/null 2>&1 || \
+            gh release create latest --title "Clip Forge - build terbaru" \
+              --notes "APK build terbaru (ditimpa tiap build)." --prerelease
+          gh release upload latest ClipForge.apk --clobber
